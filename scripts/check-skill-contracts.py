@@ -19,7 +19,7 @@ defend that sentence instead — "short" with no number attached is not a limit,
 grows one defensible entry at a time. #146 added the twenty-second and twenty-third entries and moved this number
 with it, #26 the twenty-fourth, #79 the twenty-fifth, #256 the twenty-sixth without moving it, #263 the
 twenty-seventh and twenty-eighth, #262 the twenty-ninth, #166 the thirtieth, #84 the thirty-first to thirty-fourth
-and #239 the thirty-fifth and thirty-sixth, both without moving it, #304 the thirty-seventh, #320 the thirty-eighth and #329 the thirty-ninth to forty-first, #340 retired five and replaced them with five, without moving it, #343 the forty-second and #355 the forty-third; a cap that is not moved with the entry reads as already exceeded, and the next author
+and #239 the thirty-fifth and thirty-sixth, both without moving it, #304 the thirty-seventh, #320 the thirty-eighth and #329 the thirty-ninth to forty-first, #340 retired five and replaced them with five, without moving it, #343 the forty-second, #355 the forty-third, and #362 retired one (#147) and replaced it with one, without moving it; a cap that is not moved with the entry reads as already exceeded, and the next author
 cannot tell whether the list is at its limit or the sentence is stale — which is how this said twenty-five over twenty-six, and thirty over thirty-six.
 """
 
@@ -380,14 +380,15 @@ CONTRACTS = (
     ),
     (
         "skills/implement/SKILL.md",
-        "register it dynamically via `define_subagent` or delegate to a `self` subagent",
-        "Under Antigravity, subagents are not auto-discovered from markdown files under "
-        ".claude/agents/ or .agents/agents/. Without explicit invocation instructions, an agent "
-        "executing implement defaults to the inline review fallback (reviewed_by=inline), "
-        "losing reviewer independence. Review cannot defend it: deleting the Antigravity "
-        "paths leaves implement reading completely normal to a Claude Code reader, while "
-        "Antigravity agents silently lose the ability to invoke an independent reviewer "
-        "subagent. See #147.",
+        "Invoke `<name>` directly via `invoke_subagent` when it is in this session's available subagents; only when `<name>` is not loaded in this session, read `.agents/agents/<name>.md` (or `.claude/agents/<name>.md`) and register it via `define_subagent` (`Name`, `Description`, `SystemPrompt`, `EnableWriteTools: true`, `EnableSubagentTools: false`, `EnableMCPTools: false`), or delegate to a `self` subagent",
+        "Antigravity auto-discovers `.agents/agents/<name>.md` at session start (enforcing "
+        "read-only + `run_command` at the tool layer), while `define_subagent` bundles file "
+        "writes and `run_command` under `EnableWriteTools` (`EnableWriteTools: false` strips "
+        "`run_command`, leaving a reviewer unable to run `git diff` or validators) and takes "
+        "PascalCase flags (#362, replacing #147). Review cannot defend it: flipping "
+        "`EnableWriteTools: true` back to `false` reads as hardening a read-only reviewer, "
+        "dropping the primary `invoke_subagent` route reads as unifying onto one registration "
+        "path, and either breaks Antigravity reviews silently.",
     ),
     (
         "skills/init/SKILL.md",
@@ -454,10 +455,12 @@ CONTRACTS = (
     (
         "skills/implement/SKILL.md",
         "its prompt must forbid writing any file, the receipt included",
-        "The self route is the one route whose reviewer keeps its write tools, and the gates' "
-        "blocks tell their reader to fix findings and write the receipt (#329). Without the ban "
-        "it can carry them out on the diff it is reviewing. Review cannot defend it: without "
-        "the sentence, 'use self' reads as an equivalent route.",
+        "Both unloaded fallback routes (`define_subagent` with `EnableWriteTools: true`, needed "
+        "to retain `run_command`, and `self`) keep write tools, and the gates' blocks tell "
+        "their reader to fix findings and write the receipt (#329, #362). Without the ban "
+        "the fallback reviewer can carry them out on the diff it is reviewing. Review cannot "
+        "defend it: without the sentence, the fallback routes read as equivalent to the "
+        "tool-restricted `.agents/agents/<name>.md` custom subagent.",
     ),
 )
 

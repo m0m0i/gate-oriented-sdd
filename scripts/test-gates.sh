@@ -7631,32 +7631,39 @@ case "$err" in *"never as a task"*) c3=ok ;; *) c3=no ;; esac
      "control=$c0 stripped-exit=$c1 names-file=$c2 names-needle=$c3"
 
 
-# 54b. implement stripped of Antigravity reviewer invocation instruction must fail.
+# 54b. implement stripped of Antigravity reviewer invocation hierarchy, PascalCase
+#      define_subagent flags (`EnableWriteTools: true`), write-ban, or kill step must fail.
 #
-# #147. Under Antigravity, subagents are not auto-discovered from markdown files.
-# If implement loses its instructions for dynamic registration via define_subagent or
-# self subagent delegation, Antigravity agents fall back to inline reviews and lose
-# reviewer independence.
+# #147, #329, #362. Antigravity loads `.agents/agents/<name>.md` at session start for direct
+# `invoke_subagent` (read-only + `run_command` at the tool layer). Only when `<name>` is not
+# loaded in the session does `implement` fall back to `define_subagent` (`EnableWriteTools: true`,
+# `EnableSubagentTools: false`, `EnableMCPTools: false`) or `self`, with an explicit prompt
+# write-ban because `EnableWriteTools: false` strips `run_command`.
 r=$(contracts_repo contracts-control)
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(contracts_repo contracts-antigravity-stripped)
-python3 - "$r" <<'PYEOF'
+c54b_bad=""
+for mut in \
+  'primary|Invoke `<name>` directly via `invoke_subagent` when it is in this session'\''s available subagents|invoke the subagent if possible' \
+  'false-write|EnableWriteTools: true|EnableWriteTools: false' \
+  'snake-case|`EnableWriteTools: true`, `EnableSubagentTools: false`, `EnableMCPTools: false`|`enable_write_tools=true`, `enable_subagent_tools=false`' \
+  'write-ban|its prompt must forbid writing any file, the receipt included|its prompt asks for a receipt' \
+  'kill|then end the reviewer with `manage_subagents`|then wait for the reviewer'; do
+  rest=${mut#*|}; label=${mut%%|*}; target=${rest%%|*}; repl=${rest#*|}
+  r=$(contracts_repo "contracts-ag-$label")
+  python3 - "$r" "$target" "$repl" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "implement", "SKILL.md")
-needle = "register it dynamically via `define_subagent` or delegate to a `self` subagent"
-src = p.read_text()
-p.write_text(src.replace(needle, "invoke the subagent if possible"))
+p.write_text(p.read_text().replace(sys.argv[2], sys.argv[3]))
 PYEOF
-out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
-[ "$out" = "1" ] && c1=ok || c1=no
-case "$err" in *"skills/implement/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
-case "$err" in *"define_subagent"*) c3=ok ;; *) c3=no ;; esac
+  out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+  case "$out:$err" in 1:*"skills/implement/SKILL.md"*) ;; *) c54b_bad="${c54b_bad}$label=$out " ;; esac
+done
 
-[ "$c0$c1$c2$c3" = "okokokok" ] && report "implement stripped of Antigravity reviewer invocation fails" ok \
+[ "$c0" = "ok" ] && [ -z "$c54b_bad" ] && report "implement stripped of Antigravity reviewer invocation fails" ok \
   || report "implement stripped of Antigravity reviewer invocation fails" no \
-     "control=$c0 stripped-exit=$c1 names-file=$c2 names-needle=$c3"
+     "control=$c0 $c54b_bad"
 
 # 406. #329 AC3 — the shared reviewer contract stripped of its turn-end rule must fail. It is the
 #      first file CONTRACTS reads outside skills/, so this is also the case that shows the guard
