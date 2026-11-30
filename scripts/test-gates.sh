@@ -10126,12 +10126,14 @@ manifest_repo() {
   [ -f "$ROOT/.claude-plugin/hooks.json" ] && cp "$ROOT/.claude-plugin/hooks.json" "$r/.claude-plugin/"
   for f in "$ROOT"/hooks/*.sh; do cp "$f" "$r/hooks/"; done
   # #304 AC8: this repository's own Stop timeouts, held to gate-lib.sh's ceilings with the plugin's.
-  mkdir -p "$r/.claude" && cp "$ROOT/.claude/settings.json" "$r/.claude/"
+  mkdir -p "$r/.claude/agents" && cp "$ROOT/.claude/settings.json" "$r/.claude/"
+  cp "$ROOT/.claude/agents/gate-sdd-reviewer.md" "$r/.claude/agents/"
   printf '# AGENTS\n' > "$r/AGENTS.md"
   ln -s ../AGENTS.md "$r/rules/AGENTS.md" 2>/dev/null || cp "$r/AGENTS.md" "$r/rules/AGENTS.md"
   cp -R "$ROOT/reviewers" "$r/reviewers"
   # #83: the three directory contracts init copies, and this repository's copies of them.
   mkdir -p "$r/assets" "$r/.specs/_archive" "$r/.work_logs"
+  cp "$ROOT/assets/upgrade-install.py" "$r/assets/"
   [ -d "$ROOT/assets/directory-contracts" ] && cp -R "$ROOT/assets/directory-contracts" "$r/assets/"
   for f in .specs/README.md .specs/_archive/README.md .work_logs/README.md; do cp "$ROOT/$f" "$r/$f"; done
   echo "$r"
@@ -10281,6 +10283,62 @@ out=$(run_manifest "$r"); [ "$out" = "0" ] && f13=ok || f13=no
 [ "$f1$f2$f3$f4$f5$f6$f7$f8$f9$f10$f11$f12$f13" = "okokokokokokokokokokokokok" ] && report "check-manifests holds a reviewer to its frontmatter and a rulebook to having none" ok \
   || report "check-manifests holds a reviewer to its frontmatter and a rulebook to having none" no \
      "nofm=$f1/$f2 name=$f3/$f4 nodesc=$f5/$f6 rulebook-fm=$f7/$f8 contract-fm=$f9/$f10 none=$f11/$f12 control=$f13"
+
+# #362 AC2, AC6. Shipped reviewers in `reviewers/` (the template included) and this repository's
+# `.claude/agents/gate-sdd-reviewer.md` keep Claude Code's `tools: Read, Grep, Glob, Bash` and
+# `model: inherit`, while `assets/upgrade-install.py`'s Antigravity frontmatter transform must emit
+# `subagent: true`, `mainAgent: false`, `tools: [read_file, run_command, manage_task]`, exclude
+# `view_file` and every write or subagent tool, and leave every body byte after `---` untouched.
+mf362_bad=""
+r=$(manifest_repo mf-rv-notools); grep -v '^tools:' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"reviewers/python-reviewer.md"*"tools"*) ;; *) mf362_bad="${mf362_bad}cc-tools=$out " ;; esac
+
+r=$(manifest_repo mf-rv-nomodel); grep -v '^model:' "$ROOT/reviewers/_template/reviewer.md" > "$r/reviewers/_template/reviewer.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"reviewers/_template/reviewer.md"*"model"*) ;; *) mf362_bad="${mf362_bad}tpl-model=$out " ;; esac
+
+r=$(manifest_repo mf-rv-dogfood); sed 's/^tools: .*/tools: [read_file, run_command, manage_task]/' "$ROOT/.claude/agents/gate-sdd-reviewer.md" > "$r/.claude/agents/gate-sdd-reviewer.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*".claude/agents/gate-sdd-reviewer.md"*"tools"*) ;; *) mf362_bad="${mf362_bad}dogfood-tools=$out " ;; esac
+
+r=$(manifest_repo mf-rv-noupgrade); rm -f "$r/assets/upgrade-install.py"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"upgrade-install.py"*) ;; *) mf362_bad="${mf362_bad}missing-upgrade=$out " ;; esac
+
+for mut in \
+  'scalar|s/f"tools: \[{.*, }\.join(ANTIGRAVITY_REVIEWER_TOOLS)}\]"/"tools: Read, Grep, Glob, Bash"/' \
+  'nosubagent|s/"subagent: true",//' \
+  'maintrue|s/"mainAgent: false"/"mainAgent: true"/' \
+  'norun|s/"run_command", //' \
+  'viewfile|s/"manage_task"/"manage_task", "view_file"/' \
+  'writefile|s/"manage_task"/"manage_task", "write_file"/' \
+  'subagenttool|s/"manage_task"/"manage_task", "invoke_subagent"/' \
+  'bodydrift|s/+ info\["tail"\]/+ info["tail"] + b" "/'; do
+  label=${mut%%|*}; expr=${mut#*|}
+  r=$(manifest_repo "mf-rv-ag-$label")
+  python3 - "$r/assets/upgrade-install.py" "$label" <<'PYM'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); kind = sys.argv[2]; t = p.read_text()
+rep = {
+    "scalar": ('f"tools: [{\', \'.join(ANTIGRAVITY_REVIEWER_TOOLS)}]"', '"tools: Read, Grep, Glob, Bash"'),
+    "nosubagent": ('        "subagent: true",\n', ""),
+    "maintrue": ('"mainAgent: false"', '"mainAgent: true"'),
+    "norun": ('"run_command", ', ""),
+    "viewfile": ('"manage_task"', '"manage_task", "view_file"'),
+    "writefile": ('"manage_task"', '"manage_task", "write_file"'),
+    "subagenttool": ('"manage_task"', '"manage_task", "invoke_subagent"'),
+    "bodydrift": ('+ info["tail"]', '+ info["tail"] + b" "'),
+}[kind]
+if rep[0] not in t:
+    raise SystemExit(f"missing target {rep[0]!r}")
+p.write_text(t.replace(rep[0], rep[1], 1))
+PYM
+  out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+  case "$out:$err" in 1:*"Traceback"*) mf362_bad="${mf362_bad}ag-$label=traceback " ;; 1:*upgrade-install.py*) ;; *) mf362_bad="${mf362_bad}ag-$label=$out " ;; esac
+done
+[ -z "$mf362_bad" ] && report "check-manifests holds Claude Code reviewer frontmatter and upgrade-install's Antigravity transform" ok \
+  || report "check-manifests holds Claude Code reviewer frontmatter and upgrade-install's Antigravity transform" no "$mf362_bad"
 
 # #144. check-manifests.py pairs Claude Code SessionStart with Antigravity PreInvocation
 # for steering digest injection. Omitting PreInvocation, or writing it in tool-style nested

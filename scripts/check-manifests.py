@@ -8,6 +8,7 @@ different identities and its hooks stop matching.
 
 Runs in CI without either CLI installed.
 """
+import importlib.util
 import json
 import pathlib
 import re
@@ -110,13 +111,28 @@ def frontmatter(text: str):
 
 REVIEWERS = PLUGIN / "reviewers"
 TEMPLATE = REVIEWERS / "_template" / "reviewer.md"
+CC_REVIEWER_TOOLS = "Read, Grep, Glob, Bash"
+AG_REQUIRED_TOOLS = ["read_file", "run_command", "manage_task"]
+AG_FORBIDDEN_TOOLS = {
+    "view_file",
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+}
 reviewer_files = sorted(REVIEWERS.glob("*.md"))
+shipped_reviewers: list[tuple[pathlib.Path, bytes]] = []
 if not reviewer_files:
     errors.append("no reviewer found under reviewers/, so no frontmatter was checked")
 for path in sorted(REVIEWERS.rglob("*.md")):
     rel = path.relative_to(ROOT)
     try:
-        text = path.read_text()
+        raw_bytes = path.read_bytes()
+        text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         errors.append(f"cannot read {rel}: {e}")
         continue
@@ -137,6 +153,161 @@ for path in sorted(REVIEWERS.rglob("*.md")):
     for key in ("name", "description"):
         if not fields.get(key):
             errors.append(f"{rel}: frontmatter has no {key}")
+    if fields.get("tools") != CC_REVIEWER_TOOLS:
+        errors.append(
+            f"{rel}: frontmatter tools is {fields.get('tools')!r}; shipped Claude Code reviewers "
+            f"must carry {CC_REVIEWER_TOOLS!r}"
+        )
+    if fields.get("model") != "inherit":
+        errors.append(
+            f"{rel}: frontmatter model is {fields.get('model')!r}; shipped Claude Code reviewers "
+            "must carry 'inherit'"
+        )
+    sample = (
+        raw_bytes.replace(b"{{REVIEWER_NAME}}", b"sample-reviewer").replace(b"{{LANGUAGE}}", b"Sample")
+        if path == TEMPLATE
+        else raw_bytes
+    )
+    shipped_reviewers.append((path, sample))
+
+if (ROOT / ".specs").is_dir():
+    dogfood_reviewer = ROOT / ".claude" / "agents" / "gate-sdd-reviewer.md"
+    dogfood_rel = dogfood_reviewer.relative_to(ROOT)
+    if not dogfood_reviewer.is_file():
+        errors.append(f"missing: {dogfood_rel}")
+    else:
+        try:
+            df_bytes = dogfood_reviewer.read_bytes()
+            df_text = df_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            errors.append(f"cannot read {dogfood_rel}: {e}")
+        else:
+            df_fields = frontmatter(df_text)
+            if df_fields is None:
+                errors.append(f"{dogfood_rel} has no frontmatter block")
+            else:
+                if df_fields.get("name") != dogfood_reviewer.stem:
+                    errors.append(
+                        f"{dogfood_rel}: frontmatter name {df_fields.get('name')!r} is not "
+                        f"{dogfood_reviewer.stem!r}"
+                    )
+                for key in ("name", "description"):
+                    if not df_fields.get(key):
+                        errors.append(f"{dogfood_rel}: frontmatter has no {key}")
+                if df_fields.get("tools") != CC_REVIEWER_TOOLS:
+                    errors.append(
+                        f"{dogfood_rel}: frontmatter tools is {df_fields.get('tools')!r}; "
+                        f"Claude Code reviewers must carry {CC_REVIEWER_TOOLS!r}"
+                    )
+                if df_fields.get("model") != "inherit":
+                    errors.append(
+                        f"{dogfood_rel}: frontmatter model is {df_fields.get('model')!r}; "
+                        "Claude Code reviewers must carry 'inherit'"
+                    )
+                shipped_reviewers.append((dogfood_reviewer, df_bytes))
+
+
+def _split_frontmatter_bytes(raw: bytes):
+    """Independent byte splitter returning (raw_key_map, body_bytes_after_close) or None."""
+    pos = 5 if raw.startswith(b"---\r\n") else (4 if raw.startswith(b"---\n") else 0)
+    if not pos:
+        return None
+    idx = pos
+    while idx < len(raw):
+        nl = raw.find(b"\n", idx)
+        end = len(raw) if nl == -1 else nl + 1
+        line = raw[idx:end]
+        stripped = line[:-2] if line.endswith(b"\r\n") else (line[:-1] if line.endswith(b"\n") else line)
+        if stripped == b"---":
+            try:
+                fm_lines = raw[pos:idx].decode("utf-8").splitlines()
+            except UnicodeDecodeError:
+                return None
+            kv: dict[str, str] = {}
+            for fm_line in fm_lines:
+                k, sep, v = fm_line.partition(":")
+                if sep and k.strip() and not k[0].isspace():
+                    kv[k.strip()] = v.strip()
+            return kv, raw[end:]
+        idx = end
+    return None
+
+
+# #362 AC6: `assets/upgrade-install.py` renders Antigravity reviewer frontmatter from the Claude
+# Code sources above. Check its transform independently against every shipped reviewer so scalar
+# `tools`, missing `subagent`/`mainAgent`/`run_command`, `view_file` alias collisions, write or
+# subagent tools, or any body byte mutation fails closed here and on unpacked release archives.
+UPGRADE_INSTALL = PLUGIN / "assets" / "upgrade-install.py"
+UPGRADE_REL = UPGRADE_INSTALL.relative_to(ROOT)
+if not UPGRADE_INSTALL.is_file():
+    errors.append(f"missing: {UPGRADE_REL} (required to render Antigravity reviewer frontmatter)")
+else:
+    render_fn = None
+    try:
+        up_spec = importlib.util.spec_from_file_location("upgrade_install", UPGRADE_INSTALL)
+        if up_spec is None or up_spec.loader is None:
+            errors.append(f"cannot load {UPGRADE_REL} module spec")
+        else:
+            up_mod = importlib.util.module_from_spec(up_spec)
+            up_spec.loader.exec_module(up_mod)
+            render_fn = getattr(up_mod, "render_antigravity_reviewer", None)
+            if not callable(render_fn):
+                errors.append(f"{UPGRADE_REL} defines no callable render_antigravity_reviewer")
+                render_fn = None
+    except Exception as e:
+        errors.append(f"cannot load {UPGRADE_REL}: {e}")
+    if render_fn is not None:
+        for r_path, in_bytes in shipped_reviewers:
+            r_rel = r_path.relative_to(ROOT)
+            in_split = _split_frontmatter_bytes(in_bytes)
+            if in_split is None:
+                continue
+            _, in_body = in_split
+            try:
+                out_bytes = render_fn(in_bytes, str(r_rel))
+            except Exception as e:
+                errors.append(f"{UPGRADE_REL} failed rendering {r_rel}: {e}")
+                continue
+            if not isinstance(out_bytes, bytes):
+                errors.append(f"{UPGRADE_REL} returned {type(out_bytes).__name__} for {r_rel}, expected bytes")
+                continue
+            out_split = _split_frontmatter_bytes(out_bytes)
+            if out_split is None:
+                errors.append(f"{UPGRADE_REL} produced invalid frontmatter delimiters for {r_rel}")
+                continue
+            out_kv, out_body = out_split
+            if out_body != in_body:
+                errors.append(f"{UPGRADE_REL} altered Markdown body bytes after closing '---' on {r_rel}")
+            if out_kv.get("subagent") != "true":
+                errors.append(
+                    f"{UPGRADE_REL} rendered subagent={out_kv.get('subagent')!r} on {r_rel}; must be 'true'"
+                )
+            if out_kv.get("mainAgent") != "false":
+                errors.append(
+                    f"{UPGRADE_REL} rendered mainAgent={out_kv.get('mainAgent')!r} on {r_rel}; must be 'false'"
+                )
+            tools_raw = out_kv.get("tools", "")
+            if not (tools_raw.startswith("[") and tools_raw.endswith("]")):
+                errors.append(
+                    f"{UPGRADE_REL} rendered non-list tools={tools_raw!r} on {r_rel}; "
+                    f"Antigravity requires {AG_REQUIRED_TOOLS!r}"
+                )
+            else:
+                tools_list = [
+                    item.strip().strip("\"'")
+                    for item in tools_raw[1:-1].split(",")
+                    if item.strip()
+                ]
+                forbidden = [t for t in tools_list if t in AG_FORBIDDEN_TOOLS]
+                if forbidden:
+                    errors.append(
+                        f"{UPGRADE_REL} rendered forbidden/conflicting tool(s) {forbidden} on {r_rel}"
+                    )
+                if tools_list != AG_REQUIRED_TOOLS:
+                    errors.append(
+                        f"{UPGRADE_REL} rendered tools={tools_list!r} on {r_rel}; "
+                        f"must be {AG_REQUIRED_TOOLS!r}"
+                    )
 
 if market and cc:
     entries = [p for p in market.get("plugins", []) if p.get("name") == cc.get("name")]
