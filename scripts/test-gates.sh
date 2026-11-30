@@ -10313,16 +10313,11 @@ r=$(manifest_repo mf-rv-noupgrade); rm -f "$r/assets/upgrade-install.py"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"upgrade-install.py"*) ;; *) mf362_bad="${mf362_bad}missing-upgrade=$out " ;; esac
 
-for mut in \
-  'scalar|s/f"tools: \[{.*, }\.join(ANTIGRAVITY_REVIEWER_TOOLS)}\]"/"tools: Read, Grep, Glob, Bash"/' \
-  'nosubagent|s/"subagent: true",//' \
-  'maintrue|s/"mainAgent: false"/"mainAgent: true"/' \
-  'norun|s/"run_command", //' \
-  'viewfile|s/"manage_task"/"manage_task", "view_file"/' \
-  'writefile|s/"manage_task"/"manage_task", "write_file"/' \
-  'subagenttool|s/"manage_task"/"manage_task", "invoke_subagent"/' \
-  'bodydrift|s/+ info\["tail"\]/+ info["tail"] + b" "/'; do
-  label=${mut%%|*}; expr=${mut#*|}
+r=$(manifest_repo mf-rv-space-delim); sed '1s/^---$/--- /' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"Traceback"*) mf362_bad="${mf362_bad}space-delim=traceback " ;; 1:*"reviewers/python-reviewer.md"*) ;; *) mf362_bad="${mf362_bad}space-delim=$out " ;; esac
+
+for label in scalar nosubagent maintrue norun viewfile writefile subagenttool bodydrift; do
   r=$(manifest_repo "mf-rv-ag-$label")
   python3 - "$r/assets/upgrade-install.py" "$label" <<'PYM'
 import pathlib, sys
@@ -16809,6 +16804,8 @@ for label, content in [
     ("nested-map", b"---\nname: x\ndescription: y\nextra:\n  nested: 1\n---\n"),
     ("flow-map", b"---\nname: x\ndescription: y\ntools: {a: 1}\n---\n"),
     ("bad-line", b"---\nname: x\ndescription: y\nnot a key value line\n---\n"),
+    ("bad-unicode-max", b'---\nname: x\ndescription: "\\Uffffffff"\ntools: Read, Grep, Glob, Bash\n---\n'),
+    ("bad-surrogate", b'---\nname: x\ndescription: "\\ud800"\ntools: Read, Grep, Glob, Bash\n---\n'),
 ]:
     dm = ag_project(); (dm / ".steering").mkdir()
     (dm / ".steering" / "tech.md").write_text("- Reviewer: x\n")

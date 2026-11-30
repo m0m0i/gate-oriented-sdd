@@ -261,6 +261,10 @@ else:
             r_rel = r_path.relative_to(ROOT)
             in_split = _split_frontmatter_bytes(in_bytes)
             if in_split is None:
+                errors.append(
+                    f"{r_rel}: frontmatter delimiters could not be split strictly for "
+                    f"{UPGRADE_REL} transform check"
+                )
                 continue
             _, in_body = in_split
             try:

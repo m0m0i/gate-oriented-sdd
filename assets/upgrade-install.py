@@ -625,13 +625,17 @@ def _parse_yaml_scalar(raw_val, rel, lineno):
                 elif esc in ("x", "u", "U"):
                     width = {"x": 2, "u": 4, "U": 8}[esc]
                     hex_part = raw_val[i + 1 : i + 1 + width]
-                    if len(hex_part) != width or not all(
-                        c in "0123456789abcdefABCDEF" for c in hex_part
-                    ):
+                    code = (
+                        int(hex_part, 16)
+                        if len(hex_part) == width
+                        and all(c in "0123456789abcdefABCDEF" for c in hex_part)
+                        else -1
+                    )
+                    if code < 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
                         raise Refusal(
                             f"{rel}: invalid \\{esc} escape in frontmatter on line {lineno}"
                         )
-                    chars.append(chr(int(hex_part, 16)))
+                    chars.append(chr(code))
                     i += width
                 else:
                     raise Refusal(
