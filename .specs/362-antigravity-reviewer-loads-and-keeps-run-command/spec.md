@@ -1,5 +1,5 @@
 # Spec: Antigravity loads copied reviewers with read-only shell access and `implement` invokes a shell-capable reviewer
-- Slug: 362-antigravity-reviewer-loads-and-keeps-run-command   Issue: 362   Type: bug   Status: approved
+- Slug: 362-antigravity-reviewer-loads-and-keeps-run-command   Issue: 362   Type: bug   Status: done
 - Author: m0m0i (Antigravity)   Date: 2026-11-30
 - Approved: by the maintainer on 2026-11-30.
 
