@@ -1,5 +1,5 @@
 # Spec: Split `skills/init/SKILL.md` to fit within Antigravity's 24,000-byte skill body cap and guard all skills against truncation
-- Slug: 363-init-skill-fits-antigravity-body-cap   Issue: 363   Type: bug   Status: approved
+- Slug: 363-init-skill-fits-antigravity-body-cap   Issue: 363   Type: bug   Status: done
 - Author: m0m0i (Antigravity)   Date: 2026-12-02
 - Approved: by the maintainer on 2026-12-02.
 
