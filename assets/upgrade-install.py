@@ -19,10 +19,11 @@ only when the hooks file will be current after the run, because a refreshed gate
 hooks file runs with that file's `timeout`s (`skills/init/SKILL.md:77`).
 
 Targets are read from the disk, never assumed. Antigravity is a target when `.agents/hooks.json`
-or `.agents/hooks/` exists. A reviewer contract copy is classified wherever `init` put one. A
-pre-0.41.0 install's `scripts/` guards are classified and reported, and never written: #340's
-migration removes them. With no target the script says `no install` (exit 4), unless `--install`
-asks it to make an Antigravity install.
+or `.agents/hooks/` exists. A reviewer contract copy is classified wherever `init` put one, and an
+SDD reviewer in `.agents/agents/` has its YAML frontmatter checked and rewritten for Antigravity
+with its body and rulebook untouched (#362). A pre-0.41.0 install's `scripts/` guards are
+classified and reported, and never written: #340's migration removes them. With no target the
+script says `no install` (exit 4), unless `--install` asks it to make an Antigravity install.
 
 Exit codes: 0 nothing to upgrade or all applied; 3 changes or questions pending; 4 no install;
 1 a refusal (not a repository, the plugin's own tree, an unreadable file, a stale table, a write
@@ -48,7 +49,11 @@ TABLE = PLUGIN / "assets" / "shipped-texts.json"
 TEMPLATE = PLUGIN / "hooks" / "templates" / "antigravity.hooks.json"
 HOOKS_JSON = ".agents/hooks.json"
 HOOKS_DIR = ".agents/hooks"
+AGENTS_DIR = ".agents/agents"
+STEERING_TECH = ".steering/tech.md"
 QUALITY_GATE = ".agents/hooks/quality-gate.sh"
+CLAUDE_REVIEWER_TOOLS = "Read, Grep, Glob, Bash"
+ANTIGRAVITY_REVIEWER_TOOLS = ("read_file", "run_command", "manage_task")
 HARNESS_CHECKS = (
     "check-steering-anchors.sh",
     "check-locks.py",
@@ -589,19 +594,385 @@ def hooks_plan(root, args, table):
     return out
 
 
+_YAML_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "/": "/",
+    "0": "\0",
+    "b": "\b",
+    "f": "\f",
+}
+
+
+def _parse_yaml_scalar(raw_val, rel, lineno):
+    """Parse one flat YAML scalar (quoted or plain) without PyYAML; refuse mappings/indicators."""
+    if not raw_val:
+        raise Refusal(f"{rel}: empty value in frontmatter on line {lineno}")
+    if raw_val.startswith('"'):
+        chars, i = [], 1
+        while i < len(raw_val):
+            ch = raw_val[i]
+            if ch == "\\":
+                i += 1
+                if i >= len(raw_val):
+                    raise Refusal(f"{rel}: unterminated string in frontmatter on line {lineno}")
+                esc = raw_val[i]
+                if esc in _YAML_ESCAPES:
+                    chars.append(_YAML_ESCAPES[esc])
+                elif esc in ("x", "u", "U"):
+                    width = {"x": 2, "u": 4, "U": 8}[esc]
+                    hex_part = raw_val[i + 1 : i + 1 + width]
+                    code = (
+                        int(hex_part, 16)
+                        if len(hex_part) == width
+                        and all(c in "0123456789abcdefABCDEF" for c in hex_part)
+                        else -1
+                    )
+                    if code < 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                        raise Refusal(
+                            f"{rel}: invalid \\{esc} escape in frontmatter on line {lineno}"
+                        )
+                    chars.append(chr(code))
+                    i += width
+                else:
+                    raise Refusal(
+                        f"{rel}: unsupported escape \\{esc} in frontmatter on line {lineno}"
+                    )
+            elif ch == '"':
+                tail = raw_val[i + 1 :].strip()
+                if tail and not tail.startswith("#"):
+                    raise Refusal(
+                        f"{rel}: trailing text after string in frontmatter on line {lineno}"
+                    )
+                return "".join(chars)
+            else:
+                chars.append(ch)
+            i += 1
+        raise Refusal(f"{rel}: unterminated string in frontmatter on line {lineno}")
+    if raw_val.startswith("'"):
+        chars, i = [], 1
+        while i < len(raw_val):
+            if raw_val[i] == "'":
+                if i + 1 < len(raw_val) and raw_val[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                tail = raw_val[i + 1 :].strip()
+                if tail and not tail.startswith("#"):
+                    raise Refusal(
+                        f"{rel}: trailing text after string in frontmatter on line {lineno}"
+                    )
+                return "".join(chars)
+            chars.append(raw_val[i])
+            i += 1
+        raise Refusal(f"{rel}: unterminated string in frontmatter on line {lineno}")
+    if raw_val[0] == "{":
+        raise Refusal(
+            f"{rel}: flow mapping or unquoted placeholder in frontmatter on line {lineno}"
+        )
+    if raw_val[0] in "|>*&!@`%":
+        raise Refusal(
+            f"{rel}: unsupported YAML indicator {raw_val[0]!r} in frontmatter on line {lineno}"
+        )
+    val = re.split(r"\s+#", raw_val, maxsplit=1)[0].rstrip()
+    if re.search(r":(?:\s|$)", val):
+        raise Refusal(f"{rel}: unquoted colon in frontmatter scalar on line {lineno}")
+    if val in ("true", "True", "TRUE"):
+        return True
+    if val in ("false", "False", "FALSE"):
+        return False
+    if val in ("null", "Null", "NULL", "~"):
+        return None
+    return val
+
+
+def _parse_yaml_flow_list(raw_val, rel, lineno):
+    """Parse a flat YAML flow sequence `[a, b, c]`."""
+    items_raw, cur = [], []
+    in_single = in_double = escaped = False
+    i = 1
+    while i < len(raw_val):
+        ch = raw_val[i]
+        if in_double:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < len(raw_val) and raw_val[i + 1] == "'":
+                    cur.append("'")
+                    i += 1
+                else:
+                    in_single = False
+        elif ch == '"':
+            in_double = True
+            cur.append(ch)
+        elif ch == "'":
+            in_single = True
+            cur.append(ch)
+        elif ch in "[{":
+            raise Refusal(f"{rel}: nested collection in frontmatter list on line {lineno}")
+        elif ch == "]":
+            tail = raw_val[i + 1 :].strip()
+            if tail and not tail.startswith("#"):
+                raise Refusal(f"{rel}: trailing text after list in frontmatter on line {lineno}")
+            last = "".join(cur).strip()
+            if not items_raw and not last:
+                return []
+            if last:
+                items_raw.append(last)
+            return [_parse_yaml_scalar(item, rel, lineno) for item in items_raw]
+        elif ch == ",":
+            part = "".join(cur).strip()
+            if not part:
+                raise Refusal(f"{rel}: empty item in frontmatter list on line {lineno}")
+            items_raw.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    raise Refusal(f"{rel}: unterminated '[' in frontmatter on line {lineno}")
+
+
+def parse_reviewer_frontmatter(data, rel="<reviewer>"):
+    """Split `data` at line 1's `---` and closing `---`, keeping the body as untouched bytes."""
+    if data.startswith(b"---\r\n"):
+        eol, pos = b"\r\n", 5
+    elif data.startswith(b"---\n"):
+        eol, pos = b"\n", 4
+    else:
+        raise Refusal(f"{rel}: missing YAML frontmatter opening '---' on line 1")
+    idx = pos
+    fm_end = body_start = None
+    while idx < len(data):
+        nl = data.find(b"\n", idx)
+        next_idx = len(data) if nl == -1 else nl + 1
+        line_bytes = data[idx:next_idx]
+        stripped_b = (
+            line_bytes[:-2]
+            if line_bytes.endswith(b"\r\n")
+            else (line_bytes[:-1] if line_bytes.endswith(b"\n") else line_bytes)
+        )
+        if stripped_b == b"---":
+            fm_end, body_start = idx, next_idx
+            break
+        idx = next_idx
+    if fm_end is None:
+        raise Refusal(f"{rel}: unclosed YAML frontmatter (missing closing '---')")
+    try:
+        fm_text = data[pos:fm_end].decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Refusal(f"{rel}: frontmatter is not valid UTF-8: {e}") from e
+    parsed, raw_lines = {}, {}
+    seq_key = seq_indent = None
+    for offset, raw_line in enumerate(fm_text.splitlines()):
+        lineno = offset + 2
+        ws = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in ws:
+            raise Refusal(f"{rel}: tab indentation in YAML frontmatter on line {lineno}")
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(ws)
+        if stripped == "-" or stripped.startswith("- "):
+            if seq_key is None:
+                raise Refusal(f"{rel}: unexpected list item in frontmatter on line {lineno}")
+            if seq_indent is None:
+                seq_indent = indent
+            elif indent != seq_indent:
+                raise Refusal(
+                    f"{rel}: inconsistent list indentation in frontmatter on line {lineno}"
+                )
+            if stripped == "-":
+                raise Refusal(f"{rel}: empty list item in frontmatter on line {lineno}")
+            item_str = stripped[2:].strip()
+            if item_str.startswith("["):
+                raise Refusal(f"{rel}: nested list in frontmatter on line {lineno}")
+            if parsed[seq_key] is None:
+                parsed[seq_key] = []
+            parsed[seq_key].append(_parse_yaml_scalar(item_str, rel, lineno))
+            continue
+        if indent > 0:
+            raise Refusal(
+                f"{rel}: nested mapping or indented scalar in frontmatter on line {lineno}"
+            )
+        seq_key = seq_indent = None
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:\s+(.*)|\s*)$", raw_line)
+        if not m:
+            raise Refusal(f"{rel}: unparseable frontmatter line {lineno}: {raw_line!r}")
+        key = m.group(1)
+        rest = (m.group(2) or "").strip()
+        if key in parsed:
+            raise Refusal(f"{rel}: duplicate frontmatter key {key!r} on line {lineno}")
+        raw_lines[key] = raw_line
+        if not rest or rest.startswith("#"):
+            parsed[key] = None
+            seq_key = key
+        elif rest.startswith("["):
+            parsed[key] = _parse_yaml_flow_list(rest, rel, lineno)
+        else:
+            parsed[key] = _parse_yaml_scalar(rest, rel, lineno)
+    for req in ("name", "description"):
+        val = parsed.get(req)
+        if not isinstance(val, str) or not val.strip():
+            raise Refusal(f"{rel}: frontmatter must have a non-empty string {req!r}")
+        if re.search(r"\{\{.*?\}\}", val):
+            raise Refusal(f"{rel}: frontmatter still holds an unrendered placeholder in {req!r}")
+    return {
+        "parsed": parsed,
+        "raw_lines": raw_lines,
+        "eol": eol,
+        "tail": data[fm_end:],
+        "body": data[body_start:],
+    }
+
+
+def classify_reviewer_frontmatter(parsed):
+    """Classify a parsed reviewer frontmatter dict as `current`, `shipped`, or `edited`."""
+    keys = set(parsed)
+    if (
+        keys <= {"name", "description", "subagent", "mainAgent", "tools", "model"}
+        and parsed.get("subagent") is True
+        and parsed.get("mainAgent") is False
+        and parsed.get("tools") == list(ANTIGRAVITY_REVIEWER_TOOLS)
+        and parsed.get("model", "inherit") == "inherit"
+    ):
+        return "current"
+    if (
+        keys in ({"name", "description", "tools"}, {"name", "description", "tools", "model"})
+        and parsed.get("tools") == CLAUDE_REVIEWER_TOOLS
+        and parsed.get("model", "inherit") == "inherit"
+    ):
+        return "shipped"
+    return "edited"
+
+
+def render_antigravity_reviewer(data, rel="<reviewer>", _info=None):
+    """Rewrite only the YAML frontmatter block for Antigravity, keeping every body byte intact."""
+    info = _info if _info is not None else parse_reviewer_frontmatter(data, rel)
+    eol = info["eol"]
+    raw = info["raw_lines"]
+    header = [
+        "---",
+        raw["name"],
+        raw["description"],
+        "subagent: true",
+        "mainAgent: false",
+        f"tools: [{', '.join(ANTIGRAVITY_REVIEWER_TOOLS)}]",
+    ]
+    return eol.join(line.encode("utf-8") for line in header) + eol + info["tail"]
+
+
+def discover_reviewers(root):
+    """Find SDD reviewer `.md` path(s) in `.agents/agents/` via `- Reviewer:` or `<stem>/rules/`."""
+    tech = root / STEERING_TECH
+    reviewer = None
+    if os.path.lexists(tech):
+        if not tech.is_file():
+            raise Refusal(
+                f"{STEERING_TECH} is not a regular file, so its Reviewer line cannot be read"
+            )
+        try:
+            tech_text = tech.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            raise Refusal(f"{STEERING_TECH} cannot be read: {e}") from e
+        for line in tech_text.splitlines():
+            m = re.match(r"^ *- *Reviewer: *(.*)$", line)
+            if m:
+                reviewer = m.group(1).strip()
+                break
+        if reviewer and (
+            "/" in reviewer
+            or "\\" in reviewer
+            or ".." in reviewer
+            or reviewer in (".", "_shared", "_template")
+        ):
+            raise Refusal(f"{STEERING_TECH} names an invalid Reviewer {reviewer!r}")
+    found = set()
+    agents_dir = root / AGENTS_DIR
+    agents_link = link_on_path(root, AGENTS_DIR)
+    if agents_link is None:
+        if os.path.lexists(agents_dir):
+            if not agents_dir.is_dir():
+                raise Refusal(
+                    f"{AGENTS_DIR} is not a directory, so reviewers under it cannot be read"
+                )
+            try:
+                entries = sorted(os.listdir(agents_dir))
+            except OSError as e:
+                raise Refusal(f"{AGENTS_DIR} cannot be read: {e}") from e
+            for entry in entries:
+                if entry.endswith(".md"):
+                    stem = entry[:-3]
+                    if (
+                        stem not in ("_shared", "_template")
+                        and (agents_dir / stem / "rules").is_dir()
+                    ):
+                        found.add(f"{AGENTS_DIR}/{entry}")
+            if reviewer and os.path.lexists(agents_dir / f"{reviewer}.md"):
+                found.add(f"{AGENTS_DIR}/{reviewer}.md")
+    else:
+        if agents_dir.is_dir():
+            try:
+                entries = sorted(os.listdir(agents_dir))
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.endswith(".md"):
+                    stem = entry[:-3]
+                    if (
+                        stem not in ("_shared", "_template")
+                        and (agents_dir / stem / "rules").is_dir()
+                    ):
+                        found.add(f"{AGENTS_DIR}/{entry}")
+        if reviewer and (os.path.lexists(agents_dir / f"{reviewer}.md") or not agents_dir.exists()):
+            found.add(f"{AGENTS_DIR}/{reviewer}.md")
+    return sorted(found), agents_link
+
+
+def classify_reviewer(root, rel):
+    """One SDD reviewer's frontmatter class: (class, detail, rendered)."""
+    path = root / rel
+    link = link_on_path(root, rel)
+    if link:
+        return "symlink", (link[1] if link[0] == rel else f"{link[0]} -> {link[1]}"), None
+    if not path.is_file():
+        raise Refusal(f"{rel} is not a regular file, so its frontmatter cannot be read")
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise Refusal(f"{rel} cannot be read: {e}") from e
+    info = parse_reviewer_frontmatter(data, rel)
+    cls = classify_reviewer_frontmatter(info["parsed"])
+    if cls == "current":
+        return "current", None, None
+    rendered = render_antigravity_reviewer(data, rel, _info=info)
+    return cls, (data if cls == "edited" else None), rendered
+
+
 def plan_project(root, args, table, current):
     """Everything one project's re-run would do, as a dict the report and the writer read."""
     ag = os.path.lexists(root / HOOKS_JSON) or os.path.lexists(root / HOOKS_DIR)
     contracts = [c for c in table["contract"]["copies"] if os.path.lexists(root / c)]
+    reviewers, agents_link = discover_reviewers(root)
     guards = [g for g in table["legacy_guards"] if os.path.lexists(root / g)]
     if args.install and not ag:
         ag = True
-    if not (ag or contracts or guards):
+    if not (ag or contracts or reviewers or guards):
         return {"no_install": True}
     plan = {
         "no_install": False,
         "copies": [],
         "contracts": [],
+        "reviewers": [],
         "guards": [],
         "hooks": None,
         "questions": [],
@@ -614,13 +985,20 @@ def plan_project(root, args, table, current):
     for rel in contracts:
         cls, detail = classify(root, rel, table["contract"]["source"], table, current)
         plan["contracts"].append((rel, table["contract"]["source"], cls, detail))
+    for rel in reviewers:
+        cls, detail, rendered = classify_reviewer(root, rel)
+        plan["reviewers"].append((rel, cls, detail, rendered))
     for rel in guards:
         cls, detail = classify(root, rel, table["legacy_guards"][rel], table, current)
         plan["guards"].append((rel, table["legacy_guards"][rel], cls, detail))
     # Every write under a symlinked directory would land somewhere else: each such directory is
     # named once, and nothing under it is written (each file under it is reported as a symlink).
     seen = set()
-    rels = [c[0] for c in plan["copies"] + plan["contracts"]] + [g[0] for g in plan["guards"]]
+    rels = (
+        [c[0] for c in plan["copies"] + plan["contracts"]]
+        + [r[0] for r in plan["reviewers"]]
+        + [g[0] for g in plan["guards"]]
+    )
     for rel in [*rels, HOOKS_JSON] if plan["hooks"] else rels:
         link = link_on_path(root, rel)
         if link and link[0] != rel and link[0] not in seen:
@@ -628,6 +1006,11 @@ def plan_project(root, args, table, current):
             plan["questions"].append(
                 f"{link[0]} is a symlink to {link[1]}; nothing is written through it"
             )
+    if agents_link and agents_link[0] not in seen:
+        seen.add(agents_link[0])
+        plan["questions"].append(
+            f"{agents_link[0]} is a symlink to {agents_link[1]}; nothing is written through it"
+        )
     # The set is judged whole: a kept quality gate that predates the runner stops the checks.
     for rel, _src, cls, detail in plan["copies"]:
         if (
@@ -666,15 +1049,28 @@ def pending(plan, args):
         )
     for rel, src, cls, _detail in plan["copies"] + plan["contracts"]:
         if cls in ("shipped", "missing"):
-            changes.append((rel, src))
+            changes.append((rel, (PLUGIN / src).read_bytes(), PLUGIN / src))
         elif cls == "edited":
             if rel in args.replace:
-                changes.append((rel, src))
+                changes.append((rel, (PLUGIN / src).read_bytes(), PLUGIN / src))
             else:
                 kept.append(rel)
                 questions.append(f"{rel} is your edit: it is replaced only with --replace {rel}")
         elif cls == "symlink":
             questions.append(f"{rel} is a symlink to {_detail}; nothing is written through it")
+    for rel, cls, detail, rendered in plan["reviewers"]:
+        if cls == "shipped":
+            changes.append((rel, rendered, None))
+        elif cls == "edited":
+            if rel in args.replace:
+                changes.append((rel, rendered, None))
+            else:
+                kept.append(rel)
+                questions.append(
+                    f"{rel} has edited frontmatter: rewritten only with --replace {rel}"
+                )
+        elif cls == "symlink":
+            questions.append(f"{rel} is a symlink to {detail}; nothing is written through it")
     h = plan["hooks"]
     hooks_write = False
     if h and h["state"] == "symlink":
@@ -729,7 +1125,7 @@ def apply(root, plan, args):
         for q in questions:
             print(f"  question {q}")
         return EXIT_PENDING
-    writes = [(rel, (PLUGIN / src).read_bytes(), PLUGIN / src) for rel, src in changes]
+    writes = list(changes)
     if hooks_write:
         writes.append((HOOKS_JSON, dump(h["proposal"]).encode("utf-8"), None))
     # Every destination is checked before any file is written, so a directory that refuses a
@@ -805,6 +1201,22 @@ def report(root, plan, args):
         else:
             note = notes[cls].format(detail=detail) if cls == "symlink" else notes[cls]
             print(f"  {cls:<8} {rel}" + (f"  ({note})" if note else ""))
+    for rel, cls, detail, rendered in plan["reviewers"]:
+        if cls == "edited":
+            print(f"  edited   {rel}  (your frontmatter edit; rewritten only with --replace {rel})")
+            cur = rendered.decode("utf-8", errors="replace").splitlines(keepends=True)
+            mine = detail.decode("utf-8", errors="replace").splitlines(keepends=True)
+            sys.stdout.writelines(
+                difflib.unified_diff(mine, cur, f"{rel} (yours)", f"{rel} (proposed)")
+            )
+        elif cls == "shipped":
+            print(
+                f"  shipped  {rel}  (Claude Code frontmatter; rewritten for Antigravity on --write)"
+            )
+        elif cls == "symlink":
+            print(f"  symlink  {rel}  (a symlink to {detail}; nothing is written through it)")
+        else:
+            print(f"  {cls:<8} {rel}")
     for rel, src, cls, detail in plan["guards"]:
         print(
             f"  guard    {rel}: {cls}"

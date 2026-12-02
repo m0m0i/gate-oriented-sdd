@@ -63,7 +63,7 @@ your-project/
 │   │                                  check-document-cascade.py, check-unreviewed-work.sh
 │   └── agents/
 │       ├── _shared/reviewer-contract.md ←  severity, output format, the receipt
-│       ├── <name>-reviewer.md     ←   the project's reviewer
+│       ├── <name>-reviewer.md     ←   the project's reviewer (Antigravity YAML frontmatter via upgrade-install.py)
 │       └── <name>-reviewer/
 │           ├── rules/*.md         ←   the rulebook — never enters a normal session
 │           └── rules-lock.json    ←   hashes, and what each rule is grounded in
@@ -73,7 +73,7 @@ your-project/
 
 ### Where the gates run from
 
-On Claude Code the gates run from the installed plugin, so `init` writes no gate script. `.claude/settings.json` declares the marketplace with `"autoUpdate": true`, enables the plugin, sets `FORCE_AUTOUPDATE_PLUGINS=1` in its `env` and keeps the per-language fast check, and a gate fix arrives by plugin update, in the desktop app's sessions too, which run no pass without that line (#256, #274, ADR-8). On Antigravity a plugin hook runs with the plugin directory as its working directory, so `init` copies the gate scripts into `.agents/hooks/`, and a fix arrives by running `init` again. A dual-target project gets both halves. The harness checks go with the gates: the quality gate runs them through `harness-checks.sh` from its own directory, so on Claude Code a check fix arrives by plugin update, and on Antigravity `init` copies them into `.agents/hooks/` beside the gates, where a fix arrives the same way the gates' does (#340). `init` writes nothing into a project's `scripts/`. On either harness the reviewer contract in the agents directory changes only when someone copies it again or re-runs `init`, and the Claude Code digest says when it differs from the plugin's. The README's Install section says how to do each.
+On Claude Code the gates run from the installed plugin, so `init` writes no gate script. `.claude/settings.json` declares the marketplace with `"autoUpdate": true`, enables the plugin, sets `FORCE_AUTOUPDATE_PLUGINS=1` in its `env` and keeps the per-language fast check, and a gate fix arrives by plugin update, in the desktop app's sessions too, which run no pass without that line (#256, #274, ADR-8). On Antigravity a plugin hook runs with the plugin directory as its working directory, so `init` copies the gate scripts into `.agents/hooks/`, and a fix arrives by running `init` again. A dual-target project gets both halves. The harness checks go with the gates: the quality gate runs them through `harness-checks.sh` from its own directory, so on Claude Code a check fix arrives by plugin update, and on Antigravity `init` copies them into `.agents/hooks/` beside the gates, where a fix arrives the same way the gates' does (#340). `init` writes nothing into a project's `scripts/`. On either harness the reviewer contract in the agents directory changes only when someone copies it again or re-runs `init` (and on Antigravity `upgrade-install.py` also rewrites `.agents/agents/<name>.md`'s YAML frontmatter for Antigravity while leaving its body and rulebook untouched, #362), and the Claude Code digest says when it differs from the plugin's. The README's Install section says how to do each.
 
 ### The chain
 
