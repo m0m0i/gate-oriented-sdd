@@ -24,6 +24,7 @@ cannot tell whether the list is at its limit or the sentence is stale — which 
 """
 
 import pathlib
+import posixpath
 import re
 import sys
 
@@ -492,14 +493,119 @@ for rel, needle, why in CONTRACTS:
     path = ROOT / rel
     if not path.is_file():
         missing.append((rel, needle, f"{rel} does not exist"))
-    elif flat(needle) not in flat(path.read_text()):
+        continue
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        missing.append((rel, needle, f"cannot read {rel}: {exc}"))
+        continue
+    if flat(needle) not in flat(content):
         missing.append((rel, needle, why))
 
-if missing:
+
+# #363 AC4: every non-SKILL.md Markdown file under skills/<name>/ (e.g. skills/init/references/*.md
+# and skills/spec/templates.md) must be explicitly linked by a Markdown link from its owning
+# skills/<name>/SKILL.md. Otherwise a split or new reference file can pass contract checks while
+# remaining unreachable to an agent that activates the skill.
+MD_LINK_RE = re.compile(r"\]\(([^)\n]+)\)")
+
+
+def extract_relative_md_links(text: str) -> set[str]:
+    """Return normalized POSIX relative paths from Markdown links, rejecting URLs, absolute paths, and `..`."""
+    links: set[str] = set()
+    for m in MD_LINK_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        if raw.startswith("<"):
+            close = raw.find(">")
+            if close == -1:
+                continue
+            target = raw[1:close].strip()
+        else:
+            target = raw.split(None, 1)[0]
+        target = target.split("#", 1)[0].split("?", 1)[0].strip()
+        if not target or target.startswith("/") or "\\" in target:
+            continue
+        first_seg = target.split("/", 1)[0]
+        if ":" in first_seg:
+            continue
+        parts = target.split("/")
+        if any(seg == ".." for seg in parts):
+            continue
+        norm = posixpath.normpath(target)
+        if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../"):
+            continue
+        links.add(norm)
+    return links
+
+
+def walk_md_files(directory: pathlib.Path, out_files: list[pathlib.Path], errs: list[str]) -> None:
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError as exc:
+        errs.append(f"cannot read {directory.relative_to(ROOT)}: {exc}")
+        return
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir()
+        except OSError as exc:
+            errs.append(f"cannot stat {entry.relative_to(ROOT)}: {exc}")
+            continue
+        if is_dir:
+            walk_md_files(entry, out_files, errs)
+        elif entry.suffix == ".md":
+            out_files.append(entry)
+
+
+ref_errors: list[str] = []
+ref_checked = 0
+skills_dir = ROOT / "skills"
+if not skills_dir.is_dir():
+    ref_errors.append("skills/ directory does not exist")
+else:
+    try:
+        skill_dirs = sorted(d for d in skills_dir.iterdir() if d.is_dir())
+    except OSError as exc:
+        ref_errors.append(f"cannot read skills/: {exc}")
+        skill_dirs = []
+    if not skill_dirs and not ref_errors:
+        ref_errors.append("skills/ has no skill directories")
+    for sdir in skill_dirs:
+        md_files: list[pathlib.Path] = []
+        walk_md_files(sdir, md_files, ref_errors)
+        skill_md = sdir / "SKILL.md"
+        refs = [p for p in md_files if p != skill_md]
+        if not refs:
+            continue
+        if not skill_md.is_file():
+            ref_errors.append(f"{sdir.relative_to(ROOT)} has reference file(s) but no SKILL.md")
+            continue
+        try:
+            skill_text = skill_md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            ref_errors.append(f"cannot read {skill_md.relative_to(ROOT)}: {exc}")
+            continue
+        linked = extract_relative_md_links(skill_text)
+        for ref_path in refs:
+            ref_checked += 1
+            rel_to_skill = ref_path.relative_to(sdir).as_posix()
+            if rel_to_skill not in linked:
+                ref_errors.append(
+                    f"{ref_path.relative_to(ROOT)} is not linked from {skill_md.relative_to(ROOT)} "
+                    f"(expected a relative Markdown link to {rel_to_skill!r})"
+                )
+
+if missing or ref_errors:
     print("check-skill-contracts FAILED", file=sys.stderr)
     for rel, needle, why in missing:
         print(f"  {rel} no longer contains: {needle!r}", file=sys.stderr)
         print(f"      {why}", file=sys.stderr)
+    for err in ref_errors:
+        print(f"  {err}", file=sys.stderr)
     sys.exit(1)
 
-print(f"check-skill-contracts: {len(CONTRACTS)} skill contract(s) present")
+print(
+    f"check-skill-contracts: {len(CONTRACTS)} skill contract(s) present; "
+    f"{ref_checked} skill reference file(s) linked"
+)

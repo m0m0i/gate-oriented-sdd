@@ -17417,6 +17417,88 @@ fi
 [ -z "$bad" ] && report "check-manifests enforces the 24,000-byte UTF-8 skill body cap and forbids frontmatter on skill references" ok \
   || report "check-manifests enforces the 24,000-byte UTF-8 skill body cap and forbids frontmatter on skill references" no "$bad"
 
+# 434. #363 AC4 — scripts/check-skill-contracts.py verifies that every non-SKILL.md Markdown file
+#      under skills/<name>/ (covering skills/init/references/*.md and skills/spec/templates.md) is
+#      linked via a Markdown link from its owning skills/<name>/SKILL.md, rejecting bare prose
+#      mentions, `..` traversals, URLs, and unreadable or invalid-UTF-8 files.
+bad=""
+r=$(contracts_repo contracts-363-control)
+out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(cat "$TMP/cerr")] "
+
+# Unlinked reference file under skills/init/references/ fails closed.
+r=$(contracts_repo contracts-363-unlinked-init)
+printf '# Orphan\n\nNever linked.\n' > "$r/skills/init/references/orphan.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[unlinked-init=$out] "
+case "$err" in *"skills/init/references/orphan.md"*) ;; *) bad="$bad[unlinked-init-msg=$err] " ;; esac
+
+# Unlinked skills/spec/templates.md fails closed (covers sibling reference files too).
+r=$(contracts_repo contracts-363-unlinked-spec)
+python3 - "$r/skills/spec/SKILL.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("(./templates.md)", "(./other.md)"))
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[unlinked-spec=$out] "
+case "$err" in *"skills/spec/templates.md"*) ;; *) bad="$bad[unlinked-spec-msg=$err] " ;; esac
+
+# Bare prose mention without a Markdown link fails closed.
+r=$(contracts_repo contracts-363-bare)
+printf '# Bare\n' > "$r/skills/init/references/bare.md"
+printf '\nSee references/bare.md for details.\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[bare=$out] "
+case "$err" in *"skills/init/references/bare.md"*) ;; *) bad="$bad[bare-msg=$err] " ;; esac
+
+# `..` traversal or external URL link does not satisfy the relative reference link check.
+r=$(contracts_repo contracts-363-traversal)
+printf '# Trav\n' > "$r/skills/init/references/trav.md"
+printf '\nSee [trav](../init/references/trav.md) and [url](https://example.com/references/trav.md).\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[traversal=$out] "
+case "$err" in *"skills/init/references/trav.md"*) ;; *) bad="$bad[traversal-msg=$err] " ;; esac
+
+# Valid relative Markdown link (with optional #fragment and title) passes.
+r=$(contracts_repo contracts-363-valid-link)
+printf '# Valid\n' > "$r/skills/init/references/valid.md"
+printf '\nSee [valid](./references/valid.md#top "Valid Ref").\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[valid-link=$out: $(cat "$TMP/cerr")] "
+
+# Moved init needle mutation in verification.md fails closed.
+r=$(contracts_repo contracts-363-moved-needle)
+python3 - "$r/skills/init/references/verification.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("Check whether it can actually be invoked", "Assume it works"))
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[moved-needle=$out] "
+case "$err" in *"skills/init/references/verification.md"*) ;; *) bad="$bad[moved-needle-msg=$err] " ;; esac
+
+# Invalid UTF-8 in owning SKILL.md fails closed cleanly (no traceback).
+r=$(contracts_repo contracts-363-badutf8)
+python3 - "$r/skills/init/SKILL.md" <<'PYEOF'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_bytes(b"\xff\xfe\n")
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[badutf8=$out] "
+case "$err" in *Traceback*) bad="$bad[badutf8-tb=$err] " ;; esac
+
+# Unreadable skills/init/references/ directory fails closed (non-root only).
+if [ "$(id -u)" -ne 0 ]; then
+  r=$(contracts_repo contracts-363-unreadable)
+  chmod 000 "$r/skills/init/references"
+  out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+  chmod 755 "$r/skills/init/references"
+  [ "$out" = "1" ] || bad="$bad[unreadable=$out] "
+  case "$err" in *Traceback*) bad="$bad[unreadable-tb=$err] " ;; esac
+fi
+
+[ -z "$bad" ] && report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" ok \
+  || report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" no "$bad"
+
 printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ] || exit 1
 
