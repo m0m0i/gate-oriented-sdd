@@ -4,7 +4,7 @@ The repository root is simultaneously a Claude Code plugin, a Claude Code market
 
 | Path | Holds | Shipped to consumers |
 | :-- | :-- | :-- |
-| `skills/<name>/SKILL.md` | one skill each, read by both harnesses | yes |
+| `skills/<name>/SKILL.md` (+ linked references) | one skill each, read by both harnesses (≤24,000 trimmed UTF-8 body bytes; optional frontmatter-free reference files under `skills/<name>/` or `skills/<name>/references/`, #363) | yes |
 | `reviewers/<name>.md` + `reviewers/<name>/rules/` | reference reviewers (Claude Code frontmatter in source) and their hash-pinned rulebooks, copied into a project by `init` and registered by neither harness from the plugin | yes |
 | `reviewers/_shared/`, `reviewers/_template/` | the reviewer contract, and the starting point for an unrecognised stack | yes |
 | `hooks/*.sh` | the gates, and `harness-checks.sh`, the quality gate's runner for the harness checks; `hooks/templates/` renders into projects | yes |

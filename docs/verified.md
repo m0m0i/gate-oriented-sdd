@@ -824,6 +824,20 @@ Commands of this session's own probing, the bypass hunts' scripts run in the mai
 - **A parent turn blocking on an explicit `wait` tool**, and **whether any runtime marker distinguishes a subagent's `Stop` payload in a way an agent cannot forge** (#365).
 - **A `minimum` or `full` document-set fixture passing both `Stop` gates clean at turn end** — V2 and V4's scratch fixtures declared `Mode: bootstrap` alongside `.specs/1-add-greet`, which `check-document-set.py` blocked on as designed.
 
+## Skill body-cap split and plugin validation, on Antigravity CLI 1.5.20 and Claude Code (#363)
+
+**Run on 2026-12-02, Antigravity CLI 1.5.20 (`agy plugin validate . --strict --json`), `claude plugin validate . --strict`, and `scripts/package-release.py`** after splitting `skills/init/SKILL.md` (`45,407` trimmed UTF-8 body bytes -> `12,328` trimmed UTF-8 body bytes) into `skills/init/SKILL.md` plus five frontmatter-free reference files under `skills/init/references/` (`ci-and-checks.md` `5,732` B, `document-modes.md` `6,243` B, `hooks-and-migrations.md` `12,011` B, `reviewer-and-templates.md` `7,063` B, `verification.md` `5,346` B).
+
+| Run | Setup | Observed |
+| :-- | :-- | :-- |
+| `agy plugin validate . --strict --json` | Repository root on `agy 1.5.20` | `components.skills: 13` (none of `skills/init/references/*.md` registered as extra skills) and **zero findings on `skills/*/SKILL.md` or `skills/init/references/*.md`**. Whole-repo `--strict` still exits `1` solely due to the unrelated pre-existing root `AGENTS.md` warning (`#364`). |
+| `claude plugin validate . --strict` | Repository root | Exited `0` (`✔ Validation passed`), listing all 13 `gate-sdd:*` skills and 3 hooks. |
+| `scripts/package-release.py` + `unzip` + `scripts/check-manifests.py` | Release archive `dist/gate-sdd.zip` unpacked to a scratch directory | Archive included `skills/init/SKILL.md` and all five `skills/init/references/*.md` files; `scripts/check-manifests.py` exited `0` (`check-manifests: both manifests agree`) against the unpacked payload. |
+
+### What these runs do not support
+
+- **A live Antigravity `init` session activating the split skill and opening each `./references/*.md` file on demand** — these runs verify static plugin validation, packaging, and deterministic guards (`check-manifests.py`, `check-skill-contracts.py`, `check-contract-path.py`), not model adherence to the when-to-read triggers in an end-to-end `init` session.
+
 ## Still to verify
 
 - [x] The Antigravity run sheet from the 2026-10-11 deep review, A1–A14 in [`reviews/2026-10-11-antigravity-checklist.md`](./reviews/2026-10-11-antigravity-checklist.md): whether a gate blocks at all, the continuation cap, timeouts, digest timing, reviewer registration and `rules/AGENTS.md` — run on 2026-10-11 on CLI 1.3.3, section above.

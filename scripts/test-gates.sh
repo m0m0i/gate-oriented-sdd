@@ -7639,7 +7639,7 @@ case "$err" in *"never as a task"*) c3=ok ;; *) c3=no ;; esac
 # loaded in the session does `implement` fall back to `define_subagent` (`EnableWriteTools: true`,
 # `EnableSubagentTools: false`, `EnableMCPTools: false`) or `self`, with an explicit prompt
 # write-ban because `EnableWriteTools: false` strips `run_command`.
-r=$(contracts_repo contracts-control)
+r=$(contracts_repo contracts-54b-control)
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
