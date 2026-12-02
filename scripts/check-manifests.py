@@ -680,6 +680,90 @@ for dogfood in (".specs/README.md", ".specs/_archive/README.md", ".work_logs/REA
         except OSError as e:
             errors.append(f"cannot read {shipped.relative_to(ROOT)} or {dogfood}: {e}")
 
+# #363 AC3: Antigravity loads only the first 24,000 UTF-8 bytes of a skill's trimmed body (after
+# the closing `---` frontmatter line) and drops the rest silently at activation time. Enforce that
+# ceiling across every skills/*/SKILL.md, and forbid YAML frontmatter on non-SKILL.md reference
+# files under skills/<name>/ so neither harness misregisters a reference file as a skill or agent.
+MAX_SKILL_BODY_BYTES = 24000
+SKILLS_DIR = PLUGIN / "skills"
+
+
+def _walk_skill_md(directory: pathlib.Path, out_files: list[pathlib.Path]) -> None:
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError as e:
+        errors.append(f"cannot read {directory.relative_to(ROOT)}: {e}")
+        return
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir()
+        except OSError as e:
+            errors.append(f"cannot stat {entry.relative_to(ROOT)}: {e}")
+            continue
+        if is_dir:
+            _walk_skill_md(entry, out_files)
+        elif entry.suffix == ".md":
+            out_files.append(entry)
+
+
+if not SKILLS_DIR.is_dir():
+    errors.append(f"missing: {SKILLS_DIR.relative_to(ROOT)} (plugin ships no skills)")
+else:
+    try:
+        skill_dirs = sorted(d for d in SKILLS_DIR.iterdir() if d.is_dir())
+    except OSError as e:
+        errors.append(f"cannot read {SKILLS_DIR.relative_to(ROOT)}: {e}")
+        skill_dirs = []
+    if not skill_dirs and not any("cannot read skills" in e for e in errors):
+        errors.append(f"{SKILLS_DIR.relative_to(ROOT)} has no skill directories")
+    for sdir in skill_dirs:
+        try:
+            top_entries = {p.name: p for p in sdir.iterdir()}
+        except OSError as e:
+            errors.append(f"cannot read {sdir.relative_to(ROOT)}: {e}")
+            continue
+        skill_md = top_entries.get("SKILL.md")
+        if skill_md is None or not skill_md.is_file():
+            errors.append(f"{sdir.relative_to(ROOT)} is missing SKILL.md")
+        else:
+            srel = skill_md.relative_to(ROOT)
+            try:
+                raw_skill = skill_md.read_bytes()
+            except OSError as e:
+                errors.append(f"cannot read {srel}: {e}")
+            else:
+                split = _split_frontmatter_bytes(raw_skill)
+                if split is None:
+                    errors.append(f"{srel}: missing or unclosed YAML frontmatter")
+                else:
+                    _, body_bytes = split
+                    try:
+                        body_text = body_bytes.decode("utf-8")
+                    except UnicodeDecodeError as e:
+                        errors.append(f"{srel}: invalid UTF-8 in skill body: {e}")
+                    else:
+                        trimmed_bytes = len(body_text.strip().encode("utf-8"))
+                        if trimmed_bytes > MAX_SKILL_BODY_BYTES:
+                            errors.append(
+                                f"{srel}: skill body is {trimmed_bytes} UTF-8 bytes; "
+                                f"Antigravity loads at most {MAX_SKILL_BODY_BYTES}"
+                            )
+        all_md: list[pathlib.Path] = []
+        _walk_skill_md(sdir, all_md)
+        for md_path in all_md:
+            if md_path == sdir / "SKILL.md":
+                continue
+            mrel = md_path.relative_to(ROOT)
+            try:
+                md_text = md_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                errors.append(f"cannot read {mrel}: {e}")
+                continue
+            if md_text.lstrip().startswith("---"):
+                errors.append(
+                    f"{mrel} carries frontmatter — skill reference files must carry no frontmatter"
+                )
+
 if errors:
     print("manifest check FAILED", file=sys.stderr)
     for e in errors:

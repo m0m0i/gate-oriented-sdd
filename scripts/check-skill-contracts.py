@@ -24,6 +24,7 @@ cannot tell whether the list is at its limit or the sentence is stale — which 
 """
 
 import pathlib
+import posixpath
 import re
 import sys
 
@@ -32,7 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 #: (skill file, required substring, why it must stay)
 CONTRACTS = (
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/reviewer-and-templates.md",
         "inside the agents directory you are installing into",
         "The contract-path guard checks that init NAMES the canonical path; it cannot check "
         "that init says WHERE to put it. The sentence this pins is the only statement of the "
@@ -75,7 +76,7 @@ CONTRACTS = (
         "availability, which is the one thing every document here says it never does.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/document-modes.md",
         "`- Mode: bootstrap`, `- Mode: minimum` or `- Mode: full` on one physical line",
         "Without the line, nothing downstream can tell a deliberate omission from an "
         "abandoned install, and check-document-set.py has nothing to verify against. The "
@@ -88,7 +89,7 @@ CONTRACTS = (
         "issue exists to close.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/reviewer-and-templates.md",
         "and do it first: for each of the three types the project already has a template for, `git mv` each existing template to the canonical filename for its type",
         "The sentence it replaced read as CONSIDERATE — keep what the team wrote, add only "
         "what is missing — and this one reads as destructive, because it renames their file. "
@@ -114,7 +115,7 @@ CONTRACTS = (
         "sentence that makes that obviousness written down.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/document-modes.md",
         "ask which document set the project is signing up for and record the answer as `- Target: minimum` or `- Target: full`",
         "This sentence is the only producer of `- Target:`. The checker can read the line "
         "perfectly and still never see one, because nothing else causes it to be written — so "
@@ -147,7 +148,7 @@ CONTRACTS = (
         "working until its suite grows past 170 s. #304 AC13; the entry below makes init measure it.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/verification.md",
         "Read `date +%s` before and after the whole `- Validators:` line, in that same shell, and report the whole seconds to the user whatever they are. The rule: at 85 s or less write no `- Validator budget:` line, over 85 s write twice the measured time and never more than 590, and where the line already exists propose only a raise, as a diff, never lowering a value someone chose. Say why whenever you write or raise it. When twice the time is over 590, write 590 and say plainly that the suite may still be cut off; the remedies are the ones the gate's own block names, a faster suite or the slow validator moved off the `- Validators:` line to CI. The value also stays at or below the shortest `\"timeout\"` a project hook file gives the quality gate, less the 10 s the gate keeps back. That is normally the 590 maximum: Claude Code's rendered settings carry no quality-gate entry, so the gate falls back to its 600 s ceiling, and on Antigravity step 3 renders 600. When a hook file the project keeps holds it lower, write that bound and name the file, because the anchor check fails a line above it; when that bound is below twice the time, give the same warning, with the gate's remedy for it: raise that `\"timeout\"` to 600, or re-run `init`, which renders it.",
         "The template entry above says when a project needs the line; this is the only place "
         "anything finds out whether it does. init already runs the whole '- Validators:' line by "
@@ -162,7 +163,7 @@ CONTRACTS = (
         "block. #320 AC1–AC4, AC3a.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/verification.md",
         "compare `command -v <word>` in the session's shell with `env PATH=/usr/bin:/bin:/usr/sbin:/sbin sh -c 'command -v \"$1\"' sh <word>`, testing each for a non-zero status, and warn about every word that resolves only in the session's shell",
         "init runs the validators and the gate by hand in the session's shell, and that pass is "
         "recorded, so a hook's `PATH` is first tried at a turn end after an edit. A tool it "
@@ -175,7 +176,7 @@ CONTRACTS = (
         "Homebrew's tools. #355 AC7.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/hooks-and-migrations.md",
         "On **Claude Code, copy no gate script.**",
         "Since 0.23.0 the Claude Code gates run from the plugin's own hooks file, and a copy "
         "in the project is the drift #245 measured at 90 to 377 lines: a fix that reaches "
@@ -186,7 +187,7 @@ CONTRACTS = (
         "argument that held for Antigravity and still does there. #256 AC4.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/hooks-and-migrations.md",
         "On a re-run, run `upgrade-install.py` before copying anything",
         "The re-run is where a project's edit to a copied gate or hooks file is lost: a copy "
         "made over it replaces the edit silently, which #343's AC3 forbids, and only the script "
@@ -195,7 +196,7 @@ CONTRACTS = (
         "what the bullet said before #343. #343 AC1, AC3.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/hooks-and-migrations.md",
         "Make sure every project-side gate copy carries a runner before any entry leaves the line",
         "The order of #340's migration is the fix. A project whose harness checks leave the `- "
         "Validators:` line while an Antigravity gate copy from before the runner still runs at "
@@ -205,7 +206,7 @@ CONTRACTS = (
         "installs this repository never sees. #340 AC8.1.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/hooks-and-migrations.md",
         "names its copy by a relative or absolute path, or through `$CLAUDE_PROJECT_DIR`",
         "The migration's first step tells a user what an unmigrated project runs: the plugin's "
         "gates stand down on an entry that runs a copy. That holds only for the entries "
@@ -218,7 +219,7 @@ CONTRACTS = (
         "complete, and the condition reads as qualification a reviewer could trim.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/verification.md",
         "Every gating validator runs clean on the current tree, run by hand in the session's own shell",
         "The session's shell is where implement's loop and every reviewer run the "
         "validators, and it is the one place the plugin's turn-end environment does not "
@@ -230,7 +231,7 @@ CONTRACTS = (
         "run of the same commands.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/ci-and-checks.md",
         "On Claude Code, copy none of them into the project and put none on the `- Validators:` line",
         "A copy in scripts/, named on the line, is where a guard fix stops: the plugin updates "
         "and the copy does not, which is #340 and what CAP-5 and LV-5 rule out. An init that "
@@ -241,7 +242,7 @@ CONTRACTS = (
         "stale in its own diffs. #340 AC8.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/ci-and-checks.md",
         "On Claude Code that is `sh .gate-sdd/hooks/harness-checks.sh`",
         "The turn-end gate runs only when source changed, and a document is never source, so "
         "CI is the one place the document-set and cascade checks bite on a documents-only "
@@ -251,7 +252,7 @@ CONTRACTS = (
         "is a check that says nothing. #340 AC1, AC3.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/ci-and-checks.md",
         "run `check-unreviewed-work.sh` in the project's CI, on pull requests",
         "The only layer of #26's fix that cannot be stepped around is the CI one, and this "
         "sentence is the only route by which an install gets it. Since #340 it runs from the "
@@ -272,14 +273,14 @@ CONTRACTS = (
         "redundant. #340 AC3.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/verification.md",
         "Check whether it can actually be invoked",
         "AC3 is a conjunction — verify AND instruct. Pinning only the instruction let the "
         "verification half be deleted with this check still green, which is a presence check "
         "asserting the wrong half rather than merely a weak one.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/verification.md",
         "tell the user to restart before their first `implement`",
         "Without it, init leaves every project where implement's inline fallback is "
         "guaranteed, so the first review of the first spec is a self-review and the "
@@ -294,7 +295,7 @@ CONTRACTS = (
         "row reads as one more signal among seven, and its loss looks like nothing.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/reviewer-and-templates.md",
         "A reviewer already in the agents directory is the project's, not a reference to replace",
         "The upgrade branch of step 3's reviewer bullet. Without it the bullet knows only the "
         "fresh install, and a re-run copies a reference rulebook over the one `contract` "
@@ -302,14 +303,14 @@ CONTRACTS = (
         "is gone; this sentence is what keeps it from going.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/reviewer-and-templates.md",
         "look in history before installing anything",
         "The stripped branch. The rulebook a contract cites is usually still in git, and "
         "without this sentence the only route left is `contract` recompiling from the contract's "
         "one-line rows — a worse rulebook than the one history holds. #84, clarification 2.",
     ),
     (
-        "skills/init/SKILL.md",
+        "skills/init/references/reviewer-and-templates.md",
         "Re-pin with `--update` only a drift the user confirms was deliberate",
         "init edits nothing in a rulebook it keeps, so an unconditional re-pin changes nothing "
         "when there is no drift and silently accepts the drift when there is: the lock "
@@ -492,14 +493,119 @@ for rel, needle, why in CONTRACTS:
     path = ROOT / rel
     if not path.is_file():
         missing.append((rel, needle, f"{rel} does not exist"))
-    elif flat(needle) not in flat(path.read_text()):
+        continue
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        missing.append((rel, needle, f"cannot read {rel}: {exc}"))
+        continue
+    if flat(needle) not in flat(content):
         missing.append((rel, needle, why))
 
-if missing:
+
+# #363 AC4: every non-SKILL.md Markdown file under skills/<name>/ (e.g. skills/init/references/*.md
+# and skills/spec/templates.md) must be explicitly linked by a Markdown link from its owning
+# skills/<name>/SKILL.md. Otherwise a split or new reference file can pass contract checks while
+# remaining unreachable to an agent that activates the skill.
+MD_LINK_RE = re.compile(r"\]\(([^)\n]+)\)")
+
+
+def extract_relative_md_links(text: str) -> set[str]:
+    """Return normalized POSIX relative paths from Markdown links, rejecting URLs, absolute paths, and `..`."""
+    links: set[str] = set()
+    for m in MD_LINK_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        if raw.startswith("<"):
+            close = raw.find(">")
+            if close == -1:
+                continue
+            target = raw[1:close].strip()
+        else:
+            target = raw.split(None, 1)[0]
+        target = target.split("#", 1)[0].split("?", 1)[0].strip()
+        if not target or target.startswith("/") or "\\" in target:
+            continue
+        first_seg = target.split("/", 1)[0]
+        if ":" in first_seg:
+            continue
+        parts = target.split("/")
+        if any(seg == ".." for seg in parts):
+            continue
+        norm = posixpath.normpath(target)
+        if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../"):
+            continue
+        links.add(norm)
+    return links
+
+
+def walk_md_files(directory: pathlib.Path, out_files: list[pathlib.Path], errs: list[str]) -> None:
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError as exc:
+        errs.append(f"cannot read {directory.relative_to(ROOT)}: {exc}")
+        return
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir()
+        except OSError as exc:
+            errs.append(f"cannot stat {entry.relative_to(ROOT)}: {exc}")
+            continue
+        if is_dir:
+            walk_md_files(entry, out_files, errs)
+        elif entry.suffix == ".md":
+            out_files.append(entry)
+
+
+ref_errors: list[str] = []
+ref_checked = 0
+skills_dir = ROOT / "skills"
+if not skills_dir.is_dir():
+    ref_errors.append("skills/ directory does not exist")
+else:
+    try:
+        skill_dirs = sorted(d for d in skills_dir.iterdir() if d.is_dir())
+    except OSError as exc:
+        ref_errors.append(f"cannot read skills/: {exc}")
+        skill_dirs = []
+    if not skill_dirs and not ref_errors:
+        ref_errors.append("skills/ has no skill directories")
+    for sdir in skill_dirs:
+        md_files: list[pathlib.Path] = []
+        walk_md_files(sdir, md_files, ref_errors)
+        skill_md = sdir / "SKILL.md"
+        refs = [p for p in md_files if p != skill_md]
+        if not refs:
+            continue
+        if not skill_md.is_file():
+            ref_errors.append(f"{sdir.relative_to(ROOT)} has reference file(s) but no SKILL.md")
+            continue
+        try:
+            skill_text = skill_md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            ref_errors.append(f"cannot read {skill_md.relative_to(ROOT)}: {exc}")
+            continue
+        linked = extract_relative_md_links(skill_text)
+        for ref_path in refs:
+            ref_checked += 1
+            rel_to_skill = ref_path.relative_to(sdir).as_posix()
+            if rel_to_skill not in linked:
+                ref_errors.append(
+                    f"{ref_path.relative_to(ROOT)} is not linked from {skill_md.relative_to(ROOT)} "
+                    f"(expected a relative Markdown link to {rel_to_skill!r})"
+                )
+
+if missing or ref_errors:
     print("check-skill-contracts FAILED", file=sys.stderr)
     for rel, needle, why in missing:
         print(f"  {rel} no longer contains: {needle!r}", file=sys.stderr)
         print(f"      {why}", file=sys.stderr)
+    for err in ref_errors:
+        print(f"  {err}", file=sys.stderr)
     sys.exit(1)
 
-print(f"check-skill-contracts: {len(CONTRACTS)} skill contract(s) present")
+print(
+    f"check-skill-contracts: {len(CONTRACTS)} skill contract(s) present; "
+    f"{ref_checked} skill reference file(s) linked"
+)

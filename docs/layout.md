@@ -108,7 +108,7 @@ gate-oriented-sdd/                 ← the repo root IS the plugin
 │   ├── hooks.json                 ← the Claude Code gates, run from the plugin (#256)
 │   └── marketplace.json           ← this repo is also its own marketplace
 ├── plugin.json                    ← Antigravity manifest (different path, no collision)
-├── skills/<name>/SKILL.md         ← read by BOTH harnesses, one copy
+├── skills/<name>/SKILL.md         ← read by BOTH harnesses, one copy (≤24,000 trimmed UTF-8 body bytes; optional frontmatter-free linked reference files under skills/<name>/ or skills/<name>/references/, #363)
 ├── reviewers/                     ← copied into the project by init; registered by neither harness
 │   ├── _shared/reviewer-contract.md
 │   ├── _template/                 ← what init clones for an unrecognised stack

@@ -97,6 +97,7 @@ EXACT = SHIPPED + INSTALLED
 #: form" — could not do (#217). Named SUFFIX until #217, after the rule it no longer carries.
 DOCUMENTS = (
     "skills/init/SKILL.md",
+    "skills/init/references/reviewer-and-templates.md",
     "docs/layout.md",
     "scripts/check-receipt-schema.py",
     # Both state the placement and were outside the comparison while the docstring, the CI
@@ -115,7 +116,10 @@ DOCUMENTS = (
 #: reviewer must name every destination; and without this the one file that decides where the
 #: contract goes could drop to the bare form and the set would be anchored to nothing. Each
 #: entry must also be in DOCUMENTS, because that is the loop that reads it — see shape_problems.
-PLACING = ("skills/init/SKILL.md",)
+PLACING = (
+    "skills/init/SKILL.md",
+    "skills/init/references/reviewer-and-templates.md",
+)
 
 SOURCES = EXACT + DOCUMENTS
 
@@ -123,7 +127,7 @@ SOURCES = EXACT + DOCUMENTS
 #: the success line print `0 source(s) agree` at exit 0 — a guard certifying a comparison it
 #: never made. `check-receipt-schema.py:150,256` already carries this for its two tuples and
 #: case 49 pins it; the same tuple arrived here without it one release later.
-MIN_SHIPPED, MIN_INSTALLED, MIN_DOCUMENTS, MIN_PLACING = 4, 1, 7, 1
+MIN_SHIPPED, MIN_INSTALLED, MIN_DOCUMENTS, MIN_PLACING = 4, 1, 8, 2
 
 #: Where each group's members must live. The grouping IS an exemption list — `SHIPPED` must name
 #: both destinations and `INSTALLED` only its own — so moving one entry between the tuples grants

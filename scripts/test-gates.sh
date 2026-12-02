@@ -7639,7 +7639,7 @@ case "$err" in *"never as a task"*) c3=ok ;; *) c3=no ;; esac
 # loaded in the session does `implement` fall back to `define_subagent` (`EnableWriteTools: true`,
 # `EnableSubagentTools: false`, `EnableMCPTools: false`) or `self`, with an explicit prompt
 # write-ban because `EnableWriteTools: false` strips `run_command`.
-r=$(contracts_repo contracts-control)
+r=$(contracts_repo contracts-54b-control)
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
@@ -8402,18 +8402,18 @@ out=$(run_contracts "$r")
 r=$(contracts_repo contracts-nomode)
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
+p = pathlib.Path(sys.argv[1], "skills", "init", "references", "document-modes.md")
 needle = "`- Mode: bootstrap`, `- Mode: minimum` or `- Mode: full` on one physical line"
 p.write_text(p.read_text().replace(needle, "a mode line somewhere"))
 PYEOF
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "1" ] && c1=ok || c1=no
-case "$err" in *"skills/init/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"skills/init/references/document-modes.md"*) c2=ok ;; *) c2=no ;; esac
 
 r=$(contracts_repo contracts-nowiring)
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
+p = pathlib.Path(sys.argv[1], "skills", "init", "references", "ci-and-checks.md")
 needle = "On Claude Code, copy none of them into the project and put none on the `- Validators:` line"
 p.write_text(p.read_text().replace(needle, "install the harness checks"))
 PYEOF
@@ -8442,7 +8442,7 @@ case "$err" in *upgrade*) c6=ok ;; *) c6=no ;; esac
 r=$(contracts_repo contracts-nodest)
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
+p = pathlib.Path(sys.argv[1], "skills", "init", "references", "reviewer-and-templates.md")
 needle = "inside the agents directory you are installing into"
 p.write_text(p.read_text().replace(needle, "next to it"))
 PYEOF
@@ -8478,7 +8478,7 @@ case "$err" in *"has neither, so read it as"*) c11=ok ;; *) c11=no ;; esac
 r=$(contracts_repo contracts-nomerge)
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
+p = pathlib.Path(sys.argv[1], "skills", "init", "references", "reviewer-and-templates.md")
 needle = "and do it first: for each of the three types the project already has a template for, `git mv` each existing template to the canonical filename for its type"
 src = p.read_text()
 if needle not in src:
@@ -8487,7 +8487,7 @@ p.write_text(src.replace(needle, "keep their wording and add only the missing ty
 PYEOF
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "1" ] && c12=ok || c12=no
-case "$err" in *"skills/init/SKILL.md"*) c13=ok ;; *) c13=no ;; esac
+case "$err" in *"skills/init/references/reviewer-and-templates.md"*) c13=ok ;; *) c13=no ;; esac
 case "$err" in *"canonical filename for its type"*) c14=ok ;; *) c14=no ;; esac
 
 [ "$c0$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10$c11$c12$c13$c14" = "okokokokokokokokokokokokokokok" ] && report "init stripped of the mode line, its wiring, its upgrade path or its destination — or spec of its bootstrap reading — fails" ok \
@@ -8506,7 +8506,7 @@ case "$err" in *"canonical filename for its type"*) c14=ok ;; *) c14=no ;; esac
 r=$(contracts_repo contracts-notarget)
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
+p = pathlib.Path(sys.argv[1], "skills", "init", "references", "document-modes.md")
 needle = "ask which document set the project is signing up for and record the answer as `- Target: minimum` or `- Target: full`"
 src = p.read_text()
 if needle not in src:
@@ -8515,7 +8515,7 @@ p.write_text(src.replace(needle, "record the mode"))
 PYEOF
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "1" ] && c1=ok || c1=no
-case "$err" in *"skills/init/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"skills/init/references/document-modes.md"*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *Target*) c3=ok ;; *) c3=no ;; esac
 
 # The control, again first: unmutated init must pass, or the accusing half above is satisfied
@@ -8697,7 +8697,7 @@ done
 # $1 = name. A repo holding every file the guard compares, all in agreement.
 cpath_repo() {
   r="$TMP/$1"
-  mkdir -p "$r/scripts" "$r/reviewers/_shared" "$r/reviewers/_template" "$r/skills/init" "$r/docs" "$r/.claude/agents" "$r/rules"
+  mkdir -p "$r/scripts" "$r/reviewers/_shared" "$r/reviewers/_template" "$r/skills/init/references" "$r/docs" "$r/.claude/agents" "$r/rules"
   cp "$ROOT/scripts/check-contract-path.py" "$r/scripts/"
   chmod +x "$r/scripts/check-contract-path.py"
   rv='x\n\nRead `_shared/reviewer-contract.md`, beside this file: `.claude/agents/_shared/reviewer-contract.md` under Claude Code, `.agents/agents/_shared/reviewer-contract.md` under Antigravity.\n'
@@ -8708,6 +8708,7 @@ cpath_repo() {
   # The file that WRITES the placement names both destinations, as the shipped reviewers must:
   # since #217 the guard holds it to that, so the closed set below is anchored to something.
   printf 'copy `_shared/reviewer-contract.md` to `.claude/agents/_shared/reviewer-contract.md` or `.agents/agents/_shared/reviewer-contract.md`\n' > "$r/skills/init/SKILL.md"
+  printf 'copy `_shared/reviewer-contract.md` to `.claude/agents/_shared/reviewer-contract.md` or `.agents/agents/_shared/reviewer-contract.md`\n' > "$r/skills/init/references/reviewer-and-templates.md"
   printf '  |-- _shared/reviewer-contract.md\n' > "$r/docs/layout.md"
   printf '"reviewers/_shared/reviewer-contract.md",\n' > "$r/scripts/check-receipt-schema.py"
   printf '`.claude/agents/_shared/reviewer-contract.md`\n' > "$r/docs/CONTRACT.md"
@@ -9030,7 +9031,10 @@ if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
 src = p.read_text()
-out = src.replace('PLACING = ("skills/init/SKILL.md",)', 'PLACING = ("docs/nowhere.md",)')
+out = src.replace(
+    'PLACING = (\n    "skills/init/SKILL.md",\n    "skills/init/references/reviewer-and-templates.md",\n)',
+    'PLACING = ("docs/nowhere.md", "skills/init/SKILL.md")',
+)
 if out == src:
     raise SystemExit("fixture no-op: PLACING tuple not found")
 p.write_text(out)
@@ -10138,6 +10142,7 @@ manifest_repo() {
   printf '# AGENTS\n' > "$r/AGENTS.md"
   ln -s ../AGENTS.md "$r/rules/AGENTS.md" 2>/dev/null || cp "$r/AGENTS.md" "$r/rules/AGENTS.md"
   cp -R "$ROOT/reviewers" "$r/reviewers"
+  cp -R "$ROOT/skills" "$r/skills"
   # #83: the three directory contracts init copies, and this repository's copies of them.
   mkdir -p "$r/assets" "$r/.specs/_archive" "$r/.work_logs"
   cp "$ROOT/assets/upgrade-install.py" "$r/assets/"
@@ -16000,8 +16005,8 @@ hv_bare=$(cd "$ROOT" && printf '%s\n' "$hv_files" | while IFS= read -r f; do gre
 # opening quote, and the command is a syntax error that runs nothing.
 hv_run='sh "${GATE_SDD_HOOKS:?set it to the hooks/ of a plugin checkout}/harness-checks.sh"'
 hv_pin='python3 "${GATE_SDD_PLUGIN_ROOT:?is unset; start a new Claude Code session}/assets/check-locks.py" --update'
-c2=ok; for f in skills/init/SKILL.md README.md README.ja.md; do grep -qF "$hv_run" "$ROOT/$f" || c2="no(runner in $f)"; done
-c3=ok; for f in skills/init/SKILL.md skills/contract/SKILL.md README.md README.ja.md; do grep -qF "$hv_pin" "$ROOT/$f" || c3="no(re-pin in $f)"; done
+c2=ok; for f in skills/init/references/ci-and-checks.md README.md README.ja.md; do grep -qF "$hv_run" "$ROOT/$f" || c2="no(runner in $f)"; done
+c3=ok; for f in skills/init/references/reviewer-and-templates.md skills/contract/SKILL.md README.md README.ja.md; do grep -qF "$hv_pin" "$ROOT/$f" || c3="no(re-pin in $f)"; done
 # The form does what it says: unset, the shell names the remedy and runs nothing; set, it runs.
 # Under every shell present, because CI's sh is dash, which accepted the apostrophe bash refuses.
 c4=ok
@@ -16543,7 +16548,7 @@ import json, pathlib
 BT = chr(96)  # a backtick: bash scans one even inside this quoted heredoc, within $(...)
 names = sorted({pathlib.Path(k).name for k in json.load(open("assets/shipped-texts.json"))["copy_set"]})
 bad = []
-for f in ("skills/init/SKILL.md", "README.md", "README.ja.md", "hooks/templates/README.md"):
+for f in ("skills/init/SKILL.md", "skills/init/references/hooks-and-migrations.md", "README.md", "README.ja.md", "hooks/templates/README.md"):
     text = open(f, encoding="utf-8").read()
     if "shipped-texts.json" not in text and "upgrade-install.py" not in text:
         bad.append(f"{f} cites neither the table nor the script")
@@ -17332,6 +17337,167 @@ for k in a b; do
 done
 [ -z "$bad" ] && report "the timeout block holds the PATH whatever its bytes: raw on stderr, strict JSON in the reason" ok \
   || report "the timeout block holds the PATH whatever its bytes: raw on stderr, strict JSON in the reason" no "$bad"
+
+# 433. #363 AC3 — scripts/check-manifests.py enforces Antigravity's 24,000-byte UTF-8 body cap
+#      across every skills/*/SKILL.md and forbids YAML frontmatter on non-SKILL.md reference files
+#      under skills/<name>/, failing closed on missing/unclosed frontmatter, invalid UTF-8,
+#      missing SKILL.md, empty/unreadable skills/, or over-cap bodies.
+bad=""
+r=$(manifest_repo mf-363-control)
+out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(cat "$TMP/mferr")] "
+
+# Exact 24,000 UTF-8 bytes (8,000 × 3-byte em-dashes, plus leading/trailing whitespace so raw > 24,000
+# while stripped UTF-8 == 24,000) MUST pass; adding 1 ASCII byte (24,001 UTF-8 bytes) MUST fail.
+r=$(manifest_repo mf-363-exact)
+python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_bytes(b"---\nname: worklog\ndescription: test\n---\n\n  " + ("\u2014" * 8000).encode("utf-8") + b"  \n")
+PYEOF
+out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[exact-24000=$out: $(cat "$TMP/mferr")] "
+
+r=$(manifest_repo mf-363-over)
+python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_bytes(b"---\nname: worklog\ndescription: test\n---\n\n" + ("\u2014" * 8000).encode("utf-8") + b"x\n")
+PYEOF
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[over-24001=$out] "
+case "$err" in *"skills/worklog/SKILL.md"*24001*24000*) ;; *) bad="$bad[over-msg=$err] " ;; esac
+
+# Missing/unclosed frontmatter fails closed.
+r=$(manifest_repo mf-363-nofm)
+printf '# no frontmatter\n' > "$r/skills/worklog/SKILL.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[nofm=$out] "
+case "$err" in *"skills/worklog/SKILL.md"*) ;; *) bad="$bad[nofm-msg=$err] " ;; esac
+
+# Invalid UTF-8 in SKILL.md body fails closed.
+r=$(manifest_repo mf-363-badutf8)
+python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_bytes(b"---\nname: worklog\ndescription: test\n---\n\xff\xfe\n")
+PYEOF
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[badutf8=$out] "
+case "$err" in *"skills/worklog/SKILL.md"*) ;; *) bad="$bad[badutf8-msg=$err] " ;; esac
+
+# Empty skills/ fails closed.
+r=$(manifest_repo mf-363-empty)
+rm -rf "$r/skills"/*
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[empty-skills=$out] "
+
+# Missing SKILL.md in a skill subdirectory (e.g. misspelled skill.md) fails closed.
+r=$(manifest_repo mf-363-misspelled)
+mkdir -p "$r/skills/bogus"
+printf -- '---\nname: bogus\ndescription: test\n---\nbody\n' > "$r/skills/bogus/skill.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[missing-skill-md=$out] "
+case "$err" in *"skills/bogus"*) ;; *) bad="$bad[missing-skill-md-msg=$err] " ;; esac
+
+# Non-SKILL.md reference file carrying YAML frontmatter fails closed.
+r=$(manifest_repo mf-363-reffm)
+mkdir -p "$r/skills/init/references"
+printf -- '---\nname: bad-ref\n---\nbody\n' > "$r/skills/init/references/bad.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+[ "$out" = "1" ] || bad="$bad[ref-fm=$out] "
+case "$err" in *"skills/init/references/bad.md"*) ;; *) bad="$bad[ref-fm-msg=$err] " ;; esac
+
+# Unreadable skills/ directory fails closed (non-root only).
+if [ "$(id -u)" -ne 0 ]; then
+  r=$(manifest_repo mf-363-unreadable)
+  chmod 000 "$r/skills"
+  out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+  chmod 755 "$r/skills"
+  [ "$out" = "1" ] || bad="$bad[unreadable-skills=$out] "
+fi
+
+[ -z "$bad" ] && report "check-manifests enforces the 24,000-byte UTF-8 skill body cap and forbids frontmatter on skill references" ok \
+  || report "check-manifests enforces the 24,000-byte UTF-8 skill body cap and forbids frontmatter on skill references" no "$bad"
+
+# 434. #363 AC4 — scripts/check-skill-contracts.py verifies that every non-SKILL.md Markdown file
+#      under skills/<name>/ (covering skills/init/references/*.md and skills/spec/templates.md) is
+#      linked via a Markdown link from its owning skills/<name>/SKILL.md, rejecting bare prose
+#      mentions, `..` traversals, URLs, and unreadable or invalid-UTF-8 files.
+bad=""
+r=$(contracts_repo contracts-363-control)
+out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(cat "$TMP/cerr")] "
+
+# Unlinked reference file under skills/init/references/ fails closed.
+r=$(contracts_repo contracts-363-unlinked-init)
+printf '# Orphan\n\nNever linked.\n' > "$r/skills/init/references/orphan.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[unlinked-init=$out] "
+case "$err" in *"skills/init/references/orphan.md"*) ;; *) bad="$bad[unlinked-init-msg=$err] " ;; esac
+
+# Unlinked skills/spec/templates.md fails closed (covers sibling reference files too).
+r=$(contracts_repo contracts-363-unlinked-spec)
+python3 - "$r/skills/spec/SKILL.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("(./templates.md)", "(./other.md)"))
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[unlinked-spec=$out] "
+case "$err" in *"skills/spec/templates.md"*) ;; *) bad="$bad[unlinked-spec-msg=$err] " ;; esac
+
+# Bare prose mention without a Markdown link fails closed.
+r=$(contracts_repo contracts-363-bare)
+printf '# Bare\n' > "$r/skills/init/references/bare.md"
+printf '\nSee references/bare.md for details.\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[bare=$out] "
+case "$err" in *"skills/init/references/bare.md"*) ;; *) bad="$bad[bare-msg=$err] " ;; esac
+
+# `..` traversal or external URL link does not satisfy the relative reference link check.
+r=$(contracts_repo contracts-363-traversal)
+printf '# Trav\n' > "$r/skills/init/references/trav.md"
+printf '\nSee [trav](../init/references/trav.md) and [url](https://example.com/references/trav.md).\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[traversal=$out] "
+case "$err" in *"skills/init/references/trav.md"*) ;; *) bad="$bad[traversal-msg=$err] " ;; esac
+
+# Valid relative Markdown link (with optional #fragment and title) passes.
+r=$(contracts_repo contracts-363-valid-link)
+printf '# Valid\n' > "$r/skills/init/references/valid.md"
+printf '\nSee [valid](./references/valid.md#top "Valid Ref").\n' >> "$r/skills/init/SKILL.md"
+out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[valid-link=$out: $(cat "$TMP/cerr")] "
+
+# Moved init needle mutation in verification.md fails closed.
+r=$(contracts_repo contracts-363-moved-needle)
+python3 - "$r/skills/init/references/verification.md" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("Check whether it can actually be invoked", "Assume it works"))
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[moved-needle=$out] "
+case "$err" in *"skills/init/references/verification.md"*) ;; *) bad="$bad[moved-needle-msg=$err] " ;; esac
+
+# Invalid UTF-8 in owning SKILL.md fails closed cleanly (no traceback).
+r=$(contracts_repo contracts-363-badutf8)
+python3 - "$r/skills/init/SKILL.md" <<'PYEOF'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_bytes(b"\xff\xfe\n")
+PYEOF
+out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "1" ] || bad="$bad[badutf8=$out] "
+case "$err" in *Traceback*) bad="$bad[badutf8-tb=$err] " ;; esac
+
+# Unreadable skills/init/references/ directory fails closed (non-root only).
+if [ "$(id -u)" -ne 0 ]; then
+  r=$(contracts_repo contracts-363-unreadable)
+  chmod 000 "$r/skills/init/references"
+  out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
+  chmod 755 "$r/skills/init/references"
+  [ "$out" = "1" ] || bad="$bad[unreadable=$out] "
+  case "$err" in *Traceback*) bad="$bad[unreadable-tb=$err] " ;; esac
+fi
+
+[ -z "$bad" ] && report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" ok \
+  || report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" no "$bad"
 
 printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ] || exit 1
