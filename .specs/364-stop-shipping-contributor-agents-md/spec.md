@@ -1,5 +1,5 @@
 # Spec: Stop shipping contributor `AGENTS.md` via `rules/AGENTS.md` and exclude it from `dist/gate-sdd.zip`
-- Slug: 364-stop-shipping-contributor-agents-md   Issue: 364   Type: bug   Status: approved
+- Slug: 364-stop-shipping-contributor-agents-md   Issue: 364   Type: bug   Status: done
 - Author: m0m0i (Antigravity)   Date: 2026-12-02
 - Approved: by the maintainer on 2026-12-03.
 
