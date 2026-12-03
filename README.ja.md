@@ -248,7 +248,7 @@ agy plugin install ./gate-oriented-sdd
 | :------------------------------ | :--------------------- | :---------------------------------------- |
 | skill | 完全 | 完全（同じパス、同じ形式） |
 | reviewer とルールブック | 完全。`init` が `.claude/agents/` にコピーし、reviewer は名前で呼び出します | 完全。同じファイルを `.agents/agents/` にコピーして `upgrade-install.py` が frontmatter を書き換え（`tools: [read_file, run_command, manage_task]`）、`invoke_subagent` で名前指定で呼び出します。未読み込み時のフォールバックはプロンプトで書き込みを禁じた `define_subagent`（`EnableWriteTools: true`）です（#362） |
-| ルール検出                      | プロジェクトのルートの `AGENTS.md`（`CLAUDE.md` の `@AGENTS.md` で読み込み。`docs/verified.md` の #239 の節で測定） | `AGENTS.md` へのシンボリックリンクにした `GEMINI.md` 経由でプロジェクトのルートの `AGENTS.md`（同じ節で測定）。加えてプラグインの `rules/AGENTS.md`（プラグインローダーが自動検出してマージ） |
+| ルール検出                      | プロジェクトのルートの `AGENTS.md`（`CLAUDE.md` の `@AGENTS.md` で読み込み。`docs/verified.md` の #239 の節で測定） | `AGENTS.md` へのシンボリックリンクにした `GEMINI.md` 経由でプロジェクトのルートの `AGENTS.md`（同じ節で測定）。プラグイン自体は `rules/` を配布しません（#364） |
 | ターン終了時の品質ゲート        | 完全（`Stop`, exit 2） | 完全（`Stop`, `{"decision":"continue"}`） |
 | review receipt のゲート         | 完全                   | 完全                                      |
 | ゲートの配布 | プラグインから（`.claude-plugin/hooks.json` がゲートを実行する。V1、V2）。品質ゲートはハーネスチェックを同じツリーから実行する（#340）。どちらの修正もプラグインの更新で届く。デスクトップアプリから始めたセッションでは、`init` が書く `env` の行があるときだけ自動更新が行われる（#274）。移行済みのプロジェクトでの実セッションは検証済み（`docs/verified.md` の #263 の節）。更新が届くことの確認は未実施（#265）。この行で自動更新が戻ることはデスクトップセッションのシェルから検証（F2）、アプリ自身が始めたセッションでも検証（F3） | `init` が `.agents/hooks/` にコピーし、ハーネスチェックとそのランナーも一緒にコピー。修正はコピーの更新で届き、`.agents/hooks.json` に書き出した `timeout` は `init` の再実行でしか届かない（#304）。`init` の再実行による更新は CLI 1.4.12 で実行（`docs/verified.md` の #343 の節） |
