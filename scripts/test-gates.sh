@@ -8697,7 +8697,7 @@ done
 # $1 = name. A repo holding every file the guard compares, all in agreement.
 cpath_repo() {
   r="$TMP/$1"
-  mkdir -p "$r/scripts" "$r/reviewers/_shared" "$r/reviewers/_template" "$r/skills/init/references" "$r/docs" "$r/.claude/agents" "$r/rules"
+  mkdir -p "$r/scripts" "$r/reviewers/_shared" "$r/reviewers/_template" "$r/skills/init/references" "$r/docs" "$r/.claude/agents"
   cp "$ROOT/scripts/check-contract-path.py" "$r/scripts/"
   chmod +x "$r/scripts/check-contract-path.py"
   rv='x\n\nRead `_shared/reviewer-contract.md`, beside this file: `.claude/agents/_shared/reviewer-contract.md` under Claude Code, `.agents/agents/_shared/reviewer-contract.md` under Antigravity.\n'
@@ -8713,7 +8713,6 @@ cpath_repo() {
   printf '"reviewers/_shared/reviewer-contract.md",\n' > "$r/scripts/check-receipt-schema.py"
   printf '`.claude/agents/_shared/reviewer-contract.md`\n' > "$r/docs/CONTRACT.md"
   printf '`_shared/reviewer-contract.md`\n' > "$r/AGENTS.md"
-  ln -s ../AGENTS.md "$r/rules/AGENTS.md" 2>/dev/null || cp "$r/AGENTS.md" "$r/rules/AGENTS.md"
   printf 'sit under `.agents/agents/_shared/reviewer-contract.md`\n' > "$r/docs/fidelity.md"
   echo "$r"
 }
@@ -10118,12 +10117,13 @@ fi
 
 # --- guards: scripts/check-manifests.py ---------------------------------------
 #
-# #145. Antigravity plugin loader discovers rules at rules/ (rules/AGENTS.md).
-# check-manifests.py ensures rules/AGENTS.md exists and matches root AGENTS.md.
-# Missing rules/AGENTS.md, drifted rules/AGENTS.md, or missing AGENTS.md must fail closed.
+# #364 (replaces #145). The plugin ships no rules/ directory: Antigravity's plugin loader injects
+# every Markdown file under rules/ into every consumer session (A10), and root GEMINI.md triggers a
+# strict validation warning. Contributor instructions stay in root AGENTS.md in dogfood checkouts
+# (has .specs/) and must never appear in unpacked release payloads (no .specs/).
 
 manifest_repo() {
-  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/.claude-plugin" "$r/hooks/templates" "$r/rules"
+  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/.claude-plugin" "$r/hooks/templates"
   cp "$ROOT/scripts/check-manifests.py" "$r/scripts/"
   chmod +x "$r/scripts/check-manifests.py"
   cp "$ROOT/.claude-plugin/plugin.json" "$r/.claude-plugin/"
@@ -10140,7 +10140,6 @@ manifest_repo() {
   mkdir -p "$r/.claude/agents" && cp "$ROOT/.claude/settings.json" "$r/.claude/"
   cp "$ROOT/.claude/agents/gate-sdd-reviewer.md" "$r/.claude/agents/"
   printf '# AGENTS\n' > "$r/AGENTS.md"
-  ln -s ../AGENTS.md "$r/rules/AGENTS.md" 2>/dev/null || cp "$r/AGENTS.md" "$r/rules/AGENTS.md"
   cp -R "$ROOT/reviewers" "$r/reviewers"
   cp -R "$ROOT/skills" "$r/skills"
   # #83: the three directory contracts init copies, and this repository's copies of them.
@@ -10152,31 +10151,70 @@ manifest_repo() {
 }
 run_manifest() { ( cd "$1" && python3 scripts/check-manifests.py >/dev/null 2>"$TMP/mferr"; printf '%s' "$?" ) }
 
+bad=""
 r=$(manifest_repo mf-control)
-out=$(run_manifest "$r"); [ "$out" = "0" ] && c0=ok || c0=no
+out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(tr '\n' ';' < "$TMP/mferr" | head -c 200)] "
 
-r=$(manifest_repo mf-missing-rules)
-rm -f "$r/rules/AGENTS.md"
+r=$(manifest_repo mf-rules-populated)
+mkdir -p "$r/rules"; printf '# Leaked\n' > "$r/rules/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
-[ "$out" = "1" ] && c1=ok || c1=no
-case "$err" in *"missing: rules/AGENTS.md"*) c2=ok ;; *) c2=no ;; esac
+case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-populated=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-drift)
-rm -f "$r/rules/AGENTS.md"
-printf '# DRIFTED\n' > "$r/rules/AGENTS.md"
+r=$(manifest_repo mf-rules-empty)
+mkdir -p "$r/rules"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
-[ "$out" = "1" ] && c3=ok || c3=no
-case "$err" in *"rules/AGENTS.md has drifted from AGENTS.md"*) c4=ok ;; *) c4=no ;; esac
+case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-empty=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+r=$(manifest_repo mf-rules-symlink)
+ln -s ../nonexistent-rules "$r/rules"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-symlink=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+r=$(manifest_repo mf-root-gemini-md)
+printf '# GEMINI\n' > "$r/GEMINI.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"GEMINI.md exists at the plugin root"*) ;; *) bad="$bad[gemini-md=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+r=$(manifest_repo mf-release-agents-md)
+rm -r "$r/.specs" "$r/.work_logs"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[release-agents=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
 r=$(manifest_repo mf-missing-root)
 rm -f "$r/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
-[ "$out" = "1" ] && c5=ok || c5=no
-case "$err" in *"missing: AGENTS.md"*|*"missing: rules/AGENTS.md"*) c6=ok ;; *) c6=no ;; esac
+case "$out:$err" in 1:*"missing: AGENTS.md"*) ;; *) bad="$bad[missing-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-[ "$c0$c1$c2$c3$c4$c5$c6" = "okokokokokokok" ] && report "check-manifests verifies rules/AGENTS.md matches AGENTS.md and fails closed" ok \
-  || report "check-manifests verifies rules/AGENTS.md matches AGENTS.md and fails closed" no \
-     "control=$c0 missing-rules-exit=$c1 missing-rules-err=$c2 drift-exit=$c3 drift-err=$c4 missing-root-exit=$c5 missing-root-err=$c6"
+r=$(manifest_repo mf-broken-symlink-root)
+rm -f "$r/AGENTS.md"; ln -s nonexistent-agents.md "$r/AGENTS.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[broken-symlink-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+r=$(manifest_repo mf-dir-root)
+rm -f "$r/AGENTS.md"; mkdir -p "$r/AGENTS.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[dir-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+r=$(manifest_repo mf-badutf8-root)
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\xff\xfe# bad\n")' "$r/AGENTS.md"
+out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[badutf8-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
+
+[ -z "$bad" ] && report "check-manifests forbids rules/ and root GEMINI.md, forbids AGENTS.md in release payloads, and requires readable AGENTS.md in dogfood" ok \
+  || report "check-manifests forbids rules/ and root GEMINI.md, forbids AGENTS.md in release payloads, and requires readable AGENTS.md in dogfood" no "$bad"
+
+r=$(manifest_repo mf-unreadable-agents)
+chmod 000 "$r/AGENTS.md" 2>/dev/null
+if cat "$r/AGENTS.md" >/dev/null 2>&1; then
+  chmod 644 "$r/AGENTS.md" 2>/dev/null
+  note_skip "mf/unreadable-agents-md" "permissions not enforced here (running as root?)"
+else
+  out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
+  chmod 644 "$r/AGENTS.md" 2>/dev/null
+  case "$out:$err" in 1:*"AGENTS.md"*) u1=ok ;; *) u1="no(exit=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200))" ;; esac
+  [ "$u1" = "ok" ] && report "check-manifests fails closed when dogfood AGENTS.md is unreadable" ok \
+    || report "check-manifests fails closed when dogfood AGENTS.md is unreadable" no "$u1"
+fi
 
 # #83. init step 3 copies .specs/README.md, .specs/_archive/README.md and .work_logs/README.md
 # from assets/directory-contracts/, and this repository's own copies are the ones it runs by.
@@ -10199,9 +10237,9 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && d5=ok || d5=no
 case "$err" in *"missing: .specs/README.md"*) d6=ok ;; *) d6=no ;; esac
 
-# A release payload ships no .specs/ or .work_logs/: the sources alone are required of it.
+# A release payload ships no .specs/, .work_logs/, or AGENTS.md: the sources alone are required of it.
 r=$(manifest_repo mf-dc-release)
-rm -r "$r/.specs" "$r/.work_logs"
+rm -r "$r/.specs" "$r/.work_logs" "$r/AGENTS.md"
 out=$(run_manifest "$r"); [ "$out" = "0" ] && d7=ok || d7=no
 rm -f "$r/assets/directory-contracts/work_logs/README.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
@@ -10712,7 +10750,7 @@ EOF
 r=$(manifest_repo mf-no-settings); rm -f "$r/.claude/settings.json"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"missing: .claude/settings.json"*) a=ok ;; *) a="no(exit=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200))" ;; esac
-r=$(manifest_repo mf-release-no-settings); rm -r "$r/.claude" "$r/.specs" "$r/.work_logs"
+r=$(manifest_repo mf-release-no-settings); rm -r "$r/.claude" "$r/.specs" "$r/.work_logs" "$r/AGENTS.md"
 out=$(run_manifest "$r"); [ "$out" = 0 ] && b=ok || b="no(exit=$out: $(tr '\n' ';' < "$TMP/mferr" | head -c 200))"
 [ "$a$b" = "okok" ] && report "check-manifests requires this repository's settings, and not of a release payload" ok \
   || report "check-manifests requires this repository's settings, and not of a release payload" no "dogfood=$a release=$b"
@@ -14672,38 +14710,55 @@ fi
 
 # --- guards: scripts/check-version-bump.py ------------------------------------
 #
-# #145. check-version-bump.py must include rules/ in SHIPPED so any change
-# to plugin rules enforces a version bump.
+# #364 (replaces #145, retires #240). check-version-bump.py enforces a version bump on live
+# shipped paths (such as skills/), omits rules/ from SHIPPED now that the plugin ships no rules,
+# and lets contributor-only AGENTS.md edits pass unbumped.
 
 vbump_repo() {
-  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/rules"
+  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/skills/spec" "$r/rules"
   cp "$ROOT/scripts/check-version-bump.py" "$r/scripts/"
   chmod +x "$r/scripts/check-version-bump.py"
   ( cd "$r" && git init -q && git config user.email "test@example.com" && git config user.name "test" )
   printf '{\n  "version": "1.0.0"\n}\n' > "$r/plugin.json"
-  printf 'rules v1\n' > "$r/rules/AGENTS.md"
+  printf '# spec v1\n' > "$r/skills/spec/SKILL.md"
+  printf '# AGENTS v1\n' > "$r/AGENTS.md"
+  printf '# rules v1\n' > "$r/rules/foo.md"
   ( cd "$r" && git add -A && git commit -qm "init" )
-  printf 'rules v2\n' > "$r/rules/AGENTS.md"
-  ( cd "$r" && git add -A && git commit -qm "change rules without bump" )
+  printf '# spec v2\n' > "$r/skills/spec/SKILL.md"
+  ( cd "$r" && git add -A && git commit -qm "change shipped skill without bump" )
   echo "$r"
 }
 run_vbump() { ( cd "$1" && python3 scripts/check-version-bump.py HEAD~1 >/dev/null 2>"$TMP/vberr"; printf '%s' "$?" ) }
 
-r=$(vbump_repo vb-rules)
+r=$(vbump_repo vb-shipped)
 out=$(run_vbump "$r"); err=$(cat "$TMP/vberr")
 [ "$out" = "1" ] && c1=ok || c1=no
-case "$err" in *"rules/AGENTS.md"*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"skills/spec/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
 
 ( cd "$r" && git checkout -q HEAD~1 )
 printf '{\n  "version": "1.1.0"\n}\n' > "$r/plugin.json"
-printf 'rules v2\n' > "$r/rules/AGENTS.md"
-( cd "$r" && git add -A && git commit -qm "change rules with bump" )
+printf '# spec v2\n' > "$r/skills/spec/SKILL.md"
+( cd "$r" && git add -A && git commit -qm "change shipped skill with bump" )
 out=$(run_vbump "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
-[ "$c0$c1$c2" = "okokok" ] && report "check-version-bump includes rules/ in SHIPPED" ok \
-  || report "check-version-bump includes rules/ in SHIPPED" no \
-     "bumped-exit=$c0 unbumped-exit=$c1 unbumped-err=$c2"
+# Contributor-only AGENTS.md edit passes unbumped (#240 retired by #364).
+( cd "$r" && git checkout -q HEAD~1 )
+printf '# AGENTS v2\n' > "$r/AGENTS.md"
+( cd "$r" && git add -A && git commit -qm "edit AGENTS.md without bump" )
+out=$(run_vbump "$r")
+[ "$out" = "0" ] && c3=ok || c3=no
+
+# rules/ is no longer in SHIPPED (#364).
+( cd "$r" && git checkout -q HEAD~1 )
+printf '# rules v2\n' > "$r/rules/foo.md"
+( cd "$r" && git add -A && git commit -qm "edit rules without bump" )
+out=$(run_vbump "$r")
+[ "$out" = "0" ] && c4=ok || c4=no
+
+[ "$c0$c1$c2$c3$c4" = "okokokokok" ] && report "check-version-bump enforces bumps on shipped paths and excludes rules/ and AGENTS.md" ok \
+  || report "check-version-bump enforces bumps on shipped paths and excludes rules/ and AGENTS.md" no \
+     "bumped-exit=$c0 unbumped-exit=$c1 unbumped-err=$c2 agents-unbumped=$c3 rules-not-shipped=$c4"
 
 
 
@@ -14737,19 +14792,18 @@ try:
             'reviewers/_shared/reviewer-contract.md',
             'hooks/gate-lib.sh',
             'hooks/templates/antigravity.hooks.json',
-            'rules/AGENTS.md',
             'assets/check-steering-anchors.sh',
-            'AGENTS.md',
             'README.md',
             'LICENSE',
         ]
         missing = [r for r in required if r not in names]
-        # Must exclude internal development assets
+        # Must exclude internal development assets and contributor rules (#364)
         forbidden_prefixes = (
             '.specs/', '.steering/', '.work_logs/', 'scripts/',
-            'evals/', 'docs/', '.github/', '.vscode/', '.git'
+            'evals/', 'docs/', '.github/', '.vscode/', '.git', 'rules/'
         )
-        leaked = [n for n in names if any(n.startswith(p) for p in forbidden_prefixes)]
+        forbidden_exact = {'rules', 'AGENTS.md', 'GEMINI.md'}
+        leaked = [n for n in names if n in forbidden_exact or any(n.startswith(p) for p in forbidden_prefixes)]
         if missing or leaked:
             print(f'missing={missing} leaked={leaked}', file=sys.stderr)
             sys.exit(1)
@@ -14765,14 +14819,31 @@ unzip -q "$pkg_out" -d "$pkg_unpacked" 2>/dev/null
 python3 "$ROOT/scripts/check-manifests.py" "$pkg_unpacked" >/dev/null 2>"$TMP/pkgmanifesterr"
 [ "$?" = "0" ] && c_pkg2=ok || c_pkg2=no
 
-# 3b. Verify check-manifests fails closed on corrupted/tampered extracted tree
+# 3b. Verify check-manifests fails closed on corrupted/tampered extracted tree:
+# missing shipped file, injected rules/AGENTS.md, or injected AGENTS.md.
 pkg_broken="$TMP/pkg-broken"
 rm -rf "$pkg_broken" && cp -r "$pkg_unpacked" "$pkg_broken"
-rm -f "$pkg_broken/rules/AGENTS.md"
+rm -f "$pkg_broken/plugin.json"
 python3 "$ROOT/scripts/check-manifests.py" "$pkg_broken" >/dev/null 2>"$TMP/pkgbrokenerr"
 [ "$?" = "1" ] && c_pkg2b=ok || c_pkg2b=no
 err=$(cat "$TMP/pkgbrokenerr" 2>/dev/null)
-case "$err" in *"missing: rules/AGENTS.md"*) c_pkg2c=ok ;; *) c_pkg2c=no ;; esac
+case "$err" in *"missing: plugin.json"*) c_pkg2c=ok ;; *) c_pkg2c=no ;; esac
+
+pkg_rules="$TMP/pkg-broken-rules"
+rm -rf "$pkg_rules" && cp -r "$pkg_unpacked" "$pkg_rules"
+mkdir -p "$pkg_rules/rules" && printf '# Leaked\n' > "$pkg_rules/rules/AGENTS.md"
+python3 "$ROOT/scripts/check-manifests.py" "$pkg_rules" >/dev/null 2>"$TMP/pkgruleserr"
+pkg_rules_rc="$?"
+err=$(cat "$TMP/pkgruleserr" 2>/dev/null)
+case "$pkg_rules_rc:$err" in 1:*"rules/ exists at the plugin root"*) c_pkg2d=ok ;; *) c_pkg2d=no ;; esac
+
+pkg_agents="$TMP/pkg-broken-agents"
+rm -rf "$pkg_agents" && cp -r "$pkg_unpacked" "$pkg_agents"
+printf '# Contributor\n' > "$pkg_agents/AGENTS.md"
+python3 "$ROOT/scripts/check-manifests.py" "$pkg_agents" >/dev/null 2>"$TMP/pkgagentserr"
+pkg_agents_rc="$?"
+err=$(cat "$TMP/pkgagentserr" 2>/dev/null)
+case "$pkg_agents_rc:$err" in 1:*"AGENTS.md"*) c_pkg2e=ok ;; *) c_pkg2e=no ;; esac
 
 # 4. Fail-closed: missing required runtime component in fixture repo fails closed
 r="$TMP/pkg-fixture-missing"
@@ -14783,9 +14854,9 @@ pkg_fail_code="$?"
 err=$(cat "$TMP/pkgfailerr" 2>/dev/null)
 case "$err" in *"missing required runtime component"*|*"missing: "*) c_pkg4=ok ;; *) c_pkg4=no ;; esac
 
-[ "$c_pkg0$c_pkg1$c_pkg2$c_pkg2b$c_pkg2c$c_pkg3$c_pkg4" = "okokokokokokok" ] && report "package-release bundles runtime payload, excludes internal tooling, and fails closed" ok \
+[ "$c_pkg0$c_pkg1$c_pkg2$c_pkg2b$c_pkg2c$c_pkg2d$c_pkg2e$c_pkg3$c_pkg4" = "okokokokokokokokok" ] && report "package-release bundles runtime payload, excludes internal tooling, and fails closed" ok \
   || report "package-release bundles runtime payload, excludes internal tooling, and fails closed" no \
-     "run-exit=$c_pkg0 contents=$c_pkg1 manifests=$c_pkg2 manifests-fail=$c_pkg2b manifests-fail-err=$c_pkg2c fail-closed-exit=$c_pkg3 fail-closed-err=$c_pkg4"
+     "run-exit=$c_pkg0 contents=$c_pkg1 manifests=$c_pkg2 manifests-fail=$c_pkg2b manifests-fail-err=$c_pkg2c inject-rules=$c_pkg2d inject-agents=$c_pkg2e fail-closed-exit=$c_pkg3 fail-closed-err=$c_pkg4"
 
 
 

@@ -105,7 +105,6 @@ DOCUMENTS = (
     # list is part of the guard, and an unstated omission is the defect this file exists for.
     "docs/CONTRACT.md",
     "AGENTS.md",
-    "rules/AGENTS.md",
     # Added by #146 with the placement it moved, and outside the comparison until #217 — the
     # same omission, one release after the paragraph above was written.
     "docs/fidelity.md",
@@ -127,7 +126,7 @@ SOURCES = EXACT + DOCUMENTS
 #: the success line print `0 source(s) agree` at exit 0 — a guard certifying a comparison it
 #: never made. `check-receipt-schema.py:150,256` already carries this for its two tuples and
 #: case 49 pins it; the same tuple arrived here without it one release later.
-MIN_SHIPPED, MIN_INSTALLED, MIN_DOCUMENTS, MIN_PLACING = 4, 1, 8, 2
+MIN_SHIPPED, MIN_INSTALLED, MIN_DOCUMENTS, MIN_PLACING = 4, 1, 7, 2
 
 #: Where each group's members must live. The grouping IS an exemption list — `SHIPPED` must name
 #: both destinations and `INSTALLED` only its own — so moving one entry between the tuples grants

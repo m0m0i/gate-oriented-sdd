@@ -125,9 +125,7 @@ gate-oriented-sdd/                 ← the repo root IS the plugin
 │   ├── steering-digest.sh
 │   ├── steering-digest-antigravity.sh
 │   └── templates/                 ← rendered into the project by init
-├── rules/
-│   └── AGENTS.md                  ← symlink to ../AGENTS.md for Antigravity rule discovery
-├── AGENTS.md                      ← canonical rulebook (imported here by .claude/CLAUDE.md, #237)
+├── AGENTS.md                      ← contributor-only rulebook for this repo (imported here by .claude/CLAUDE.md, #237; not shipped in gate-sdd.zip, #364)
 ├── assets/                        ← the harness checks the gate runs from here, copied into .agents/hooks/ on
 │                                    Antigravity; issue templates and directory contracts, copied by init
 │   ├── check-steering-anchors.sh
@@ -148,8 +146,8 @@ gate-oriented-sdd/                 ← the repo root IS the plugin
 
 The repository root contains both the runtime plugin payload and this harness's internal development tooling (`.specs/`, `.steering/`, `.work_logs/`, `scripts/`, `evals/`, `docs/`).
 
-- **Direct `git clone` or local path install** (`agy plugin install ./gate-oriented-sdd`): Clones or unpacks the whole repository. The agent runtime safely ignores unrecognized directories via progressive disclosure (only loading `plugin.json`, `skills/`, `agents/`, `hooks/`, `rules/`; this plugin has no `agents/`, on purpose — #235), but extraneous files remain visible in workspace search or status.
-- **CI Release distribution artifact** (`gate-sdd.zip`): Built on tag release via `.github/workflows/release.yml` and `scripts/package-release.py`. Contains strictly the runtime payload (`plugin.json`, `.claude-plugin/`, `skills/`, `reviewers/`, `hooks/`, `rules/`, `assets/`, `AGENTS.md`, `README.md`, `README.ja.md`, `LICENSE`), excluding all internal development tooling. Consumers wanting a completely isolated plugin directory can download and unpack `gate-sdd.zip`.
+- **Direct `git clone` or local path install** (`agy plugin install ./gate-oriented-sdd`): Clones or unpacks the whole repository. The agent runtime safely ignores unrecognized directories via progressive disclosure (only loading `plugin.json`, `skills/`, `agents/`, `hooks/`, `rules/`; this plugin has no `agents/`, on purpose — #235 — and no `rules/`, on purpose — #364), but extraneous files remain visible in workspace search or status.
+- **CI Release distribution artifact** (`gate-sdd.zip`): Built on tag release via `.github/workflows/release.yml` and `scripts/package-release.py`. Contains strictly the runtime payload (`plugin.json`, `.claude-plugin/`, `skills/`, `reviewers/`, `hooks/`, `assets/`, `README.md`, `README.ja.md`, `LICENSE`), excluding all internal development tooling and contributor `AGENTS.md` (#364). Consumers wanting a completely isolated plugin directory can download and unpack `gate-sdd.zip`.
 
 #### Rejected alternatives (Issue #140)
 

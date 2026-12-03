@@ -838,6 +838,30 @@ Commands of this session's own probing, the bypass hunts' scripts run in the mai
 
 - **A live Antigravity `init` session activating the split skill and opening each `./references/*.md` file on demand** — these runs verify static plugin validation, packaging, and deterministic guards (`check-manifests.py`, `check-skill-contracts.py`, `check-contract-path.py`), not model adherence to the when-to-read triggers in an end-to-end `init` session.
 
+## Removal of plugin-shipped `rules/AGENTS.md` and release-payload validation, on Antigravity CLI 1.5.20 and Claude Code 2.1.332 (#364)
+
+**Run on 2026-12-03, Antigravity CLI `1.5.20`, Claude Code `2.1.332`, `scripts/package-release.py`, `scripts/check-manifests.py`, and `scripts/test-gates.sh`** after deleting `rules/AGENTS.md` (and `rules/`), removing `rules/` and `AGENTS.md` from `scripts/package-release.py`, flipping `scripts/check-manifests.py` to fail closed on `rules/`, root `GEMINI.md`, and `AGENTS.md` in unpacked release payloads (`not has_dogfood`), and removing `"rules/"` from `SHIPPED` and `.steering/tech.md` `Source globs` (Layout A).
+
+| AC / Run | Setup | Observed |
+| :-- | :-- | :-- |
+| AC1 (`scripts/package-release.py` + `unzip`) | `python3 scripts/package-release.py dist/gate-sdd.zip` on repo root, unpacked to `/tmp/verify-364.*/unzipped` | Exited `0`; archive excluded `rules/` and `AGENTS.md` (plus `GEMINI.md` and internal dev directories) while retaining all required runtime components. |
+| AC2 (`scripts/check-manifests.py`) | Run on repo root and on unpacked `/tmp/verify-364.*/unzipped` | Exited `0` (`check-manifests: both manifests agree`) on both; regression cases in `scripts/test-gates.sh` verified exit `1` on empty/populated/symlink `rules/`, root `GEMINI.md`, `AGENTS.md` in an unpacked release tree, and missing/broken-symlink/directory/invalid-UTF-8/unreadable `AGENTS.md` in a dogfood checkout. |
+| AC3 (`agy plugin validate <unpacked> --strict --json`) | Unpacked `dist/gate-sdd.zip` on `agy 1.5.20` | Exited `0` with `components.rules: 0`, `components.skills: 13`, and **zero warnings** (only the `no logo` `"severity": "note"` entry, which does not fail `--strict`). |
+| AC3 (`agy plugin validate . --json` & `--strict --json`) | Repository root on `agy 1.5.20` (Layout A) | Non-strict `--json` exited `0` with `components.rules: 0`, `components.skills: 13`, and only the single expected contributor root `AGENTS.md` warning (`"never loaded: plugins load rules only from rules/. Move it to rules/AGENTS.md"`) plus the `no logo` note; `--strict --json` exited `1` solely on that single warning (`Error: validation failed in strict mode: 1 warning`). |
+| AC3 (`HOME=<scratch> agy plugin install .`) | Local install into a sandboxed `HOME` on `agy 1.5.20` | Exited `0`, printing `✔ skills : 13 installed (...)` and installing **0 rules** (no `rules/` directory created under `<scratch>/.gemini/config/plugins/gate-sdd`). |
+| AC3 (`claude plugin validate --strict`) | Repository root and unpacked `dist/gate-sdd.zip` on `claude 2.1.332` | Exited `0` (`✔ Validation passed`) on both, listing all 13 `gate-sdd:*` skills and 3 hooks. |
+| AC3 (dogfood contributor rule loading) | Live Antigravity 2.0 desktop session in `gate-oriented-sdd` (and Claude Code `.claude/CLAUDE.md` -> `@../AGENTS.md`, previously verified in `#237`) | Observed `<RULE[.../AGENTS.md]>` injected directly from workspace root `AGENTS.md` in this Antigravity 2.0 session; `.claude/CLAUDE.md` unchanged. |
+| AC4 (`scripts/check-version-bump.py`, `scripts/check-contract-path.py`, `.steering/tech.md`) | Guard suite + `scripts/test-gates.sh` `vbump_repo` | `check-contract-path.py` exited `0` (`12 source(s) agree`); `check-version-bump.py` enforced bumps on `skills/spec/SKILL.md` while passing both `AGENTS.md`-only edits (`#240` retired) and `rules/`-only edits unbumped. |
+| AC5 & AC6 (validators + `scripts/test-gates.sh`) | `sh hooks/harness-checks.sh` plus all 10 validators on `.steering/tech.md`'s `- Validators:` line (`scripts/test-gates.sh` run with default `SIGHUP` disposition) | `harness-checks.sh` (`4 check(s) passed`), the 9 fast validators, and `scripts/test-gates.sh` (`497 passed, 0 failed, 1 skipped`, exit `0`) all passed. |
+
+**Consequences to existing documents.** `AGENTS.md`, `.steering/structure.md`, `CONTRIBUTING.md`, `.claude/agents/gate-sdd-reviewer/rules/claims-and-prose.md` (`C-6`), `README.md`, `README.ja.md`, `docs/fidelity.md` (closing A10's leakage row), `docs/layout.md`, and `docs/CONTRACT.md` (`M-2`) were updated to remove the plugin's `rules/AGENTS.md` auto-discovery and shipped-path claims and to record that the plugin ships no `rules/` and `dist/gate-sdd.zip` excludes contributor `AGENTS.md`. Older historical sections in `docs/verified.md` (including A10's original 2026-10-11 observation) were left untouched.
+
+### What these runs do not support
+
+- **A live post-update consumer Antigravity session in an unrelated workspace** — these runs verified `components.rules: 0` via `agy plugin validate` and `0` rules installed via sandboxed `agy plugin install .`, not an end-to-end plugin upgrade inside an unrelated consumer workspace checking `<user_rules>` after upgrade.
+- **Headless `agy 1.5.20` CLI workspace rule loading from root `AGENTS.md` without `GEMINI.md`** — dogfood workspace loading of root `AGENTS.md` was observed in the live Antigravity 2.0 desktop session, not re-measured in a headless `agy -p` CLI run.
+- **Passing `agy plugin validate . --strict` directly on the repository root** — under Layout A, root `AGENTS.md` intentionally stays at the repository root for contributors, so strict `agy` validation passes on unpacked `dist/gate-sdd.zip` (`exit 0`) while the repository root retains the single contributor `AGENTS.md` warning under `--strict`.
+
 ## Still to verify
 
 - [x] The Antigravity run sheet from the 2026-10-11 deep review, A1–A14 in [`reviews/2026-10-11-antigravity-checklist.md`](./reviews/2026-10-11-antigravity-checklist.md): whether a gate blocks at all, the continuation cap, timeouts, digest timing, reviewer registration and `rules/AGENTS.md` — run on 2026-10-11 on CLI 1.3.3, section above.

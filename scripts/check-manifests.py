@@ -70,7 +70,9 @@ for field in ("name", "description", "version", "author", "license"):
 # for a turn end; this is the copy that runs on one. #235.
 for stray, why in (
     ("agents", "both harnesses scan it, and this plugin ships no agents; reviewers live in reviewers/"),
+    ("rules", "Antigravity loads every Markdown file under rules/ into every consumer session, and this plugin ships no rules; contributor context stays in root AGENTS.md (#364)"),
     ("CLAUDE.md", "the validator reads it as plugin content; this repository's own is .claude/CLAUDE.md"),
+    ("GEMINI.md", "Antigravity plugin validator warns on a root GEMINI.md; this plugin ships no rules (#364)"),
     # The Claude Code gates ship from .claude-plugin/hooks.json, a path Antigravity's loader
     # does not read (V5, docs/verified.md). Claude Code's default hooks/hooks.json is merged
     # with the declared path and sits inside the directory Antigravity loads; a root hooks.json
@@ -80,7 +82,7 @@ for stray, why in (
     ("hooks/hooks.json", "Claude Code merges it with the declared path, and Antigravity loads hooks/; the Claude Code hooks file is .claude-plugin/hooks.json"),
 ):
     if (PLUGIN / stray).exists() or (PLUGIN / stray).is_symlink():
-        shown = stray + "/" if stray == "agents" else stray
+        shown = stray + "/" if stray in ("agents", "rules") else stray
         errors.append(f"{shown} exists at the plugin root: {why}")
 
 # While the reviewers were plugin agents, `claude plugin validate` read their frontmatter. They
@@ -638,23 +640,28 @@ if len(ceilings) == len(CEILING_OF):
                     )
 
 
-# Antigravity plugin loader discovers rules under rules/ (rules/AGENTS.md).
-# AGENTS.md at root is canonical context for Claude Code and this repository;
-# rules/AGENTS.md must exist and remain identical to it (typically via symlink).
-rules_agents = PLUGIN / "rules" / "AGENTS.md"
+# #364: The plugin ships no rules (rules/ is forbidden above). Root AGENTS.md is contributor
+# context for working on this repository itself (imported by .claude/CLAUDE.md on Claude Code and
+# loaded as workspace context on Antigravity), so a dogfood checkout (holding .specs/) requires it
+# as a readable UTF-8 regular file, while an unpacked release payload (lacking .specs/, produced by
+# scripts/package-release.py) must not carry it.
+has_dogfood = (ROOT / ".specs").is_dir()
 root_agents = ROOT / "AGENTS.md"
-if not root_agents.is_file():
-    errors.append(f"missing: {root_agents.relative_to(ROOT)}")
-if not rules_agents.is_file():
-    errors.append(f"missing: {rules_agents.relative_to(ROOT)} (required for Antigravity plugin loader rules discovery)")
-elif root_agents.is_file():
-    try:
-        if rules_agents.read_text() != root_agents.read_text():
-            errors.append(
-                f"{rules_agents.relative_to(ROOT)} has drifted from {root_agents.relative_to(ROOT)}; they must be identical"
-            )
-    except OSError as e:
-        errors.append(f"cannot read {rules_agents.relative_to(ROOT)} or {root_agents.relative_to(ROOT)}: {e}")
+if has_dogfood:
+    if not root_agents.is_file():
+        if root_agents.exists() or root_agents.is_symlink():
+            errors.append(f"{root_agents.relative_to(ROOT)} must be a readable regular file")
+        else:
+            errors.append(f"missing: {root_agents.relative_to(ROOT)}")
+    else:
+        try:
+            root_agents.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            errors.append(f"cannot read {root_agents.relative_to(ROOT)}: {e}")
+elif (PLUGIN / "AGENTS.md").exists() or (PLUGIN / "AGENTS.md").is_symlink():
+    errors.append(
+        "AGENTS.md exists in the release payload: contributor context must not ship in dist/gate-sdd.zip (#364)"
+    )
 
 # The three directory contracts init step 3 copies into a project (#83). Each ships under
 # assets/directory-contracts/ with its leading dot dropped, and this repository's own copy at
@@ -663,7 +670,6 @@ elif root_agents.is_file():
 # dogfood, and a release payload (package-release.py, checked by this script unpacked) ships
 # none: a tree without .specs/ is that payload, and only the sources are required of it.
 CONTRACTS_SRC = PLUGIN / "assets" / "directory-contracts"
-has_dogfood = (ROOT / ".specs").is_dir()
 for dogfood in (".specs/README.md", ".specs/_archive/README.md", ".work_logs/README.md"):
     shipped = CONTRACTS_SRC / dogfood.replace(".specs/", "specs/").replace(".work_logs/", "work_logs/")
     local = ROOT / dogfood
