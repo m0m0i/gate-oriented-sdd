@@ -3,17 +3,15 @@
 
 Bundles strictly the runtime payload into a standalone zip archive (dist/gate-sdd.zip):
   - plugin.json
-  - .claude-plugin/ (plugin.json, marketplace.json)
+  - .claude-plugin/ (plugin.json, hooks.json, marketplace.json)
   - skills/
   - reviewers/
   - hooks/
-  - rules/ (rules/AGENTS.md)
   - assets/
-  - AGENTS.md
   - README.md, README.ja.md, LICENSE
 
-Strictly excludes repository-internal development assets:
-  - .specs/, .steering/, .work_logs/, scripts/, evals/, docs/, .github/, .vscode/, .git*
+Strictly excludes repository-internal development assets and contributor instructions (#364):
+  - AGENTS.md, rules/, .specs/, .steering/, .work_logs/, scripts/, evals/, docs/, .github/, .vscode/, .git*
 
 Preserves Unix permissions (executable bits on hook scripts) and symbolic links.
 Fails closed (exit 1) if any required runtime component is missing.
@@ -37,9 +35,7 @@ REQUIRED_COMPONENTS = [
     "skills",
     "reviewers",
     "hooks",
-    "rules/AGENTS.md",
     "assets",
-    "AGENTS.md",
     "README.md",
     "LICENSE",
 ]
@@ -115,9 +111,7 @@ def package_release(source_dir: pathlib.Path, output_zip: pathlib.Path) -> None:
         "skills",
         "reviewers",
         "hooks",
-        "rules",
         "assets",
-        "AGENTS.md",
         "README.md",
         "LICENSE",
     ]
