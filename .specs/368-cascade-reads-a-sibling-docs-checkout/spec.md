@@ -1,5 +1,5 @@
 # Spec: check-document-cascade cannot verify a `- Docs:` path that names a sibling checkout
-- Slug: 368-cascade-reads-a-sibling-docs-checkout   Issue: 368   Type: bug   Status: draft
+- Slug: 368-cascade-reads-a-sibling-docs-checkout   Issue: 368   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-05
 
 ## 1. Requirements (WHAT / WHY)
@@ -9,12 +9,12 @@
 - Impact: every multi-repo project that points `- Docs:` at a local sibling checkout and declares `minimum` or `full` is red at every turn end, since the harness checks run first in the quality gate. The only passing forms are `bootstrap` or a URL, which turns both document checks off. Observed on a four-repository product on gate-sdd 0.43.0 and 0.46.0.
 - **Root cause:** both `git` calls run in the project's repository (the process cwd) with `<docs>/PRD.md` as the pathspec. A pathspec must lie inside the repository git is run in, and a sibling checkout's PRD lies in another one, so git refuses it. The check assumed the documents always live in the project's own repository, which the default `docs/` makes true and the multi-repo form does not.
 - Acceptance criteria:
-  - [ ] **AC1:** WHEN `- Docs:` names a local directory that is, or lies inside, a git repository other than the project's — #368's sibling layout, or a `docs/` that is a git submodule of the project — THE SYSTEM SHALL read the PRD's latest commit and working-tree status from the repository that holds `<docs>/PRD.md`, and pass when the downstream documents are reconciled against that commit and fail, naming the document and both SHAs, when one is stale.
-  - [ ] **AC2:** WHEN `- Docs:` names a directory inside the project's own repository (the default `docs/`, or a subdirectory such as `product/docs/`) THE SYSTEM SHALL resolve the same commit it resolves today, so every existing cascade case in `scripts/test-gates.sh` still passes unchanged.
-  - [ ] **AC3:** WHEN `- Docs:` names a directory that exists but lies in no git repository THE SYSTEM SHALL fail, and the message SHALL name `<docs>/PRD.md` and carry git's reason.
-  - [ ] **AC4:** WHEN the sibling repository's `PRD.md` has uncommitted changes THE SYSTEM SHALL fail closed as it does for an in-repo PRD.
-  - [ ] **AC5:** `skills/init/references/ci-and-checks.md` says the PRD's commit is read from the repository that holds `<docs>`, and that a project whose `- Docs:` names a sibling checkout must check that repository out at the same relative path in CI, with full history, for the cascade check to run there.
-  - [ ] **AC6:** the regression cases for AC1, AC3 and AC4 fail before the fix and pass after; every validator on `.steering/tech.md`'s `- Validators:` line and `sh hooks/harness-checks.sh` exit 0.
+  - [x] **AC1:** WHEN `- Docs:` names a local directory that is, or lies inside, a git repository other than the project's — #368's sibling layout, or a `docs/` that is a git submodule of the project — THE SYSTEM SHALL read the PRD's latest commit and working-tree status from the repository that holds `<docs>/PRD.md`, and pass when the downstream documents are reconciled against that commit and fail, naming the document and both SHAs, when one is stale.
+  - [x] **AC2:** WHEN `- Docs:` names a directory inside the project's own repository (the default `docs/`, or a subdirectory such as `product/docs/`) THE SYSTEM SHALL resolve the same commit it resolves today, so every existing cascade case in `scripts/test-gates.sh` still passes unchanged.
+  - [x] **AC3:** WHEN `- Docs:` names a directory that exists but lies in no git repository THE SYSTEM SHALL fail, and the message SHALL name `<docs>/PRD.md` and carry git's reason.
+  - [x] **AC4:** WHEN the sibling repository's `PRD.md` has uncommitted changes THE SYSTEM SHALL fail closed as it does for an in-repo PRD.
+  - [x] **AC5:** `skills/init/references/ci-and-checks.md` says the PRD's commit is read from the repository that holds `<docs>`, and that a project whose `- Docs:` names a sibling checkout must check that repository out at the same relative path in CI, with full history, for the cascade check to run there.
+  - [x] **AC6:** the regression cases for AC1, AC3 and AC4 fail before the fix and pass after; every validator on `.steering/tech.md`'s `- Validators:` line and `sh hooks/harness-checks.sh` exit 0.
 - Out of scope:
   - Reporting a sibling checkout as not applicable, the way a URL is. #368 leaves that open; verifying it is the stronger answer, and the one the brief for this fix asked for.
   - #308 (shallow clones) and #338 (squash- and rebase-merged PRD changes). Both stay open against the same `git log` call; after this fix they apply to whichever repository holds the PRD, which for a sibling checkout is the documentation repository.
