@@ -15593,10 +15593,21 @@ sib_reconcile "$r/product/docs" "$sha"
 out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "0" ] && c5=ok || c5="no($err)"
 
-[ "$c1$c2$c3$c4$c5" = "okokokokok" ] \
+# 6. A `docs/` that is a git submodule of the project resolves the submodule's commit.
+sib_docs_repo "$TMP/sub368-src"
+sha=$( cd "$TMP/sub368-src" && git rev-parse HEAD )
+sib_reconcile "$TMP/sub368-src" "$sha"
+( cd "$TMP/sub368-src" && git add . && git commit -qm rest )
+r=$(cascade_repo sub368-app minimum docs/)
+rmdir "$r/docs"
+( cd "$r" && git -c protocol.file.allow=always submodule add -q "$TMP/sub368-src" docs ) >/dev/null 2>&1
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "0" ] && c6=ok || c6="no($out $err)"
+
+[ "$c1$c2$c3$c4$c5$c6" = "okokokokokok" ] \
   && report "check-document-cascade reads the PRD's commit from the repository holding - Docs:" ok \
   || report "check-document-cascade reads the PRD's commit from the repository holding - Docs:" no \
-     "sibling=$c1 sibling-stale=$c2 sibling-dirty=$c3 no-repo=$c4 in-repo-subdir=$c5"
+     "sibling=$c1 sibling-stale=$c2 sibling-dirty=$c3 no-repo=$c4 in-repo-subdir=$c5 submodule=$c6"
 
 # 407. #309 AC1, AC2 — a project adopted before `- Mode:` declares a `bootstrap` that passes, and
 #      its window ends at the first spec the adoption line does not name.
