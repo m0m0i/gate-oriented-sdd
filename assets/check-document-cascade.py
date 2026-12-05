@@ -9,7 +9,9 @@ Serves CAP-6 (LV-4) — Planning that terminates in something the harness reads.
 Establishes the mechanical terminus for the planning chain:
   prd -> design-doc / roadmap / backlog / contract
 
-Run from the repository root. Exits 0 when downstream documents are reconciled against PRD.md.
+Run from the repository root. The PRD's commit is read from the git repository that holds the
+directory `- Docs:` names: the project's own, a sibling checkout, or a submodule. Exits 0 when
+downstream documents are reconciled against PRD.md.
 """
 
 import pathlib
@@ -84,9 +86,11 @@ def main():
     if not prd_path.is_file():
         fail(f"{prd_path} does not exist; cascade cannot be established.")
 
+    # Git runs in <docs>, so the PRD's commit comes from whichever repository holds it: the
+    # project's own for an in-repo directory, another one for a sibling checkout (#368).
     try:
         res_status = subprocess.run(
-            ["git", "status", "--porcelain", "--", str(prd_path)],
+            ["git", "-C", str(docs), "status", "--porcelain", "--", prd_path.name],
             capture_output=True,
             text=True,
             check=False,
@@ -104,7 +108,7 @@ def main():
 
     try:
         res_log = subprocess.run(
-            ["git", "log", "-n", "1", "--format=%H", "--", str(prd_path)],
+            ["git", "-C", str(docs), "log", "-n", "1", "--format=%H", "--", prd_path.name],
             capture_output=True,
             text=True,
             check=False,

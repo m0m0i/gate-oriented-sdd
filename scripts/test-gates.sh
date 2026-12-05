@@ -15541,6 +15541,74 @@ case "$err" in *uncommitted*) c12=ok ;; *) c12=no ;; esac
   || report "check-document-cascade enforces reconciliation against PRD commit SHA across modes" no \
      "boot=$c0 min=$c1 full=$c2 miss-doc=$c3/$c4 miss-line=$c5/$c6 bad-sha=$c7/$c8 stale=$c9/$c10 dirty=$c11/$c12"
 
+# 460. #368 AC1–AC4 — check-document-cascade reads the PRD's commit from the repository that
+#      holds `- Docs:`, so a sibling checkout verifies, and an in-repo subdirectory still does.
+sib_docs_repo() { # sib_docs_repo <dir>: a documentation repository with a committed PRD.md
+  mkdir -p "$1"
+  ( cd "$1" && git init -q -b main && git config user.email t@t && git config user.name t \
+    && echo "# PRD" > PRD.md && git add PRD.md && git commit -qm prd )
+}
+sib_reconcile() { # sib_reconcile <docs dir> <sha>
+  printf '# D\n\n- Reconciled against PRD: %s\n' "$2" > "$1/DESIGN.md"
+  printf '# B\n\n- Reconciled against PRD: %s\n' "$2" > "$1/BACKLOG.md"
+}
+
+# 1. #368's reproduction: `- Docs: ../docs` beside the project passes.
+mkdir -p "$TMP/sib368"
+sib_docs_repo "$TMP/sib368/docs"
+sha=$( cd "$TMP/sib368/docs" && git rev-parse HEAD )
+sib_reconcile "$TMP/sib368/docs" "$sha"
+( cd "$TMP/sib368/docs" && git add . && git commit -qm rest )
+r=$(cascade_repo sib368/app minimum ../docs)
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "0" ] && c1=ok || c1="no($err)"
+
+# 2. A later PRD commit in the sibling makes the reconciliation stale, named with both SHAs.
+echo "more" >> "$TMP/sib368/docs/PRD.md"
+( cd "$TMP/sib368/docs" && git commit -qam "prd again" )
+new_sha=$( cd "$TMP/sib368/docs" && git rev-parse HEAD )
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+case "$out:$err" in 1:*DESIGN.md*"$sha"*"$new_sha"*) c2=ok ;; *) c2="no($out $err)" ;; esac
+
+# 3. Uncommitted changes to the sibling's PRD.md fail closed.
+sib_reconcile "$TMP/sib368/docs" "$new_sha"
+echo "dirty" >> "$TMP/sib368/docs/PRD.md"
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+case "$out:$err" in 1:*uncommitted*) c3=ok ;; *) c3="no($out $err)" ;; esac
+
+# 4. A docs directory in no repository fails, naming PRD.md and git's reason.
+mkdir -p "$TMP/sib368-plain/docs"
+printf '# PRD\n' > "$TMP/sib368-plain/docs/PRD.md"
+sib_reconcile "$TMP/sib368-plain/docs" "$sha"
+r=$(cascade_repo sib368-plain/app minimum ../docs)
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+case "$out:$err" in 1:*PRD.md*"not a git repository"*) c4=ok ;; *) c4="no($out $err)" ;; esac
+
+# 5. A docs subdirectory of the project's own repository resolves the project's commit.
+r=$(cascade_repo cas-sub minimum product/docs)
+echo "Initial PRD" > "$r/product/docs/PRD.md"
+( cd "$r" && git add product/docs/PRD.md && git commit -qm "add PRD" )
+sha=$( cd "$r" && git rev-parse HEAD )
+sib_reconcile "$r/product/docs" "$sha"
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "0" ] && c5=ok || c5="no($err)"
+
+# 6. A `docs/` that is a git submodule of the project resolves the submodule's commit.
+sib_docs_repo "$TMP/sub368-src"
+sha=$( cd "$TMP/sub368-src" && git rev-parse HEAD )
+sib_reconcile "$TMP/sub368-src" "$sha"
+( cd "$TMP/sub368-src" && git add . && git commit -qm rest )
+r=$(cascade_repo sub368-app minimum docs/)
+rmdir "$r/docs"
+( cd "$r" && git -c protocol.file.allow=always submodule add -q "$TMP/sub368-src" docs ) >/dev/null 2>&1
+out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
+[ "$out" = "0" ] && c6=ok || c6="no($out $err)"
+
+[ "$c1$c2$c3$c4$c5$c6" = "okokokokokok" ] \
+  && report "check-document-cascade reads the PRD's commit from the repository holding - Docs:" ok \
+  || report "check-document-cascade reads the PRD's commit from the repository holding - Docs:" no \
+     "sibling=$c1 sibling-stale=$c2 sibling-dirty=$c3 no-repo=$c4 in-repo-subdir=$c5 submodule=$c6"
+
 # 407. #309 AC1, AC2 — a project adopted before `- Mode:` declares a `bootstrap` that passes, and
 #      its window ends at the first spec the adoption line does not name.
 #
