@@ -9,8 +9,9 @@ Serves CAP-6 (LV-4) — Planning that terminates in something the harness reads.
 Establishes the mechanical terminus for the planning chain:
   prd -> design-doc / roadmap / backlog / contract
 
-Run from the repository root. The PRD's commit is read from the git repository that holds
-`- Docs:`, which may be the project's own or a sibling checkout. Exits 0 when downstream documents are reconciled against PRD.md.
+Run from the repository root. The PRD's commit is read from the git repository that holds the
+directory `- Docs:` names: the project's own, a sibling checkout, or a submodule. Exits 0 when
+downstream documents are reconciled against PRD.md.
 """
 
 import pathlib
