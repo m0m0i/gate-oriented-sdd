@@ -1,5 +1,5 @@
 # Spec: a `- Source globs:` value git rejects makes a stale receipt read as current
-- Slug: 232-a-rejected-source-glob-reads-as-a-current-receipt   Issue: 232, with #176   Type: bug   Status: approved
+- Slug: 232-a-rejected-source-glob-reads-as-a-current-receipt   Issue: 232, with #176   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-05
 
 ## 1. Requirements (WHAT / WHY)
@@ -41,10 +41,15 @@ None needed — requirements were unambiguous. 2026-12-05. The one choice the so
   - A project whose `review-gate.sh` is older than its `gate-lib.sh` has no arm for the new state and passes on the current branch, which is #176 in an installed copy. Claude Code runs both from the plugin, and `init` copies both together on Antigravity, so it takes a hand-mixed install.
 - Why this cannot recur: case 462 is red under "discard the diff's status", so this line cannot return to reading emptiness. The default arm makes the next state added without an arm block, so #176's shape is closed for every later state, not only this one. What stays open is the class: `rg_refs` in `review-gate.sh` is still read by emptiness (#178).
 - Version: minor, the next free one when the receipt is written (0.47.0, or 0.48.0 if #368's pull request merges first). The gates block in a state where they passed, which is behaviour, not prose.
-- Mutation record: filled in by T3.
+- Mutation record: measured on 2026-12-05 on a copy of `hooks/` at `07ea7a0`, one mutation at a time, against cases 175 and 461 to 463. Unmutated, all four pass.
+  - "discard the diff's status in `gate_spec_review_state`": 462 and 463 red, `{}` and exit 0.
+  - "delete the `uncompared=*` arm in `check_current_branch`": 462 red on its two message halves; the default arm still blocks.
+  - "delete the `uncompared=*` arm in `gate_review_state_sentence`": 463 red on its two message halves; the default sentence still blocks.
+  - "delete the `*)` arm in `check_current_branch`": 461 red, `{}` and exit 0.
+  - "the unborn check accepts only the empty state": 175 red on its message; the block it gives is the `uncompared=` one.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
 - [x] T1: case 461, a state no arm names blocks on the current branch — red, then the `*)` arm in `check_current_branch` and the rebuilt table — green (AC5)
 - [x] T2: cases 462 and 463, the rejected-glob pair on the current branch, in the scan and in `check-unreviewed-work.sh` — red, then the status read, the `uncompared=` state, its two arms, the unborn condition and the rebuilt table — green (AC1–AC4)
-- [ ] T3: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC6)
+- [x] T3: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC6)
