@@ -24,6 +24,7 @@
 None asked. #368's one open design question — verify a sibling checkout, or report it as not applicable — is answered by the brief that started this work (verify it, with `git -C <docs>`), and by `init` offering the path form as a supported value of the line. The version size is proposed under Design.
 
 - 2026-12-05 — Amended before review: `docs/BACKLOG.md` row 4 says #368 "is decided with #338, not after it", because a history-free reconciliation stamp would remove #368 too, while a fix that reads history must run git in the repository holding `<docs>`. This fix takes the second branch now, ahead of #338, because a consumer's switch to `minimum` waits on it. It does not foreclose the first: if #338 settles on a stamp that needs no history, both `git` calls go and this fix goes with them. Row 4 also names a `docs/` git submodule as the same defect, so AC1 widens to it, with a test.
+- 2026-12-05 — The maintainer accepted taking #368 ahead of #338 with `git -C <docs>` ("Yes, keep git -C"), settling the order row 4 had reserved.
 - 2026-12-05 — Amended after review, on a peer session's reading of the owner's comment on #368: AC5 widens to the submodule layout. AC3 keeps git's own reason rather than a separate `git -C <docs> rev-parse --show-toplevel` probe, deliberately: `git status` fails first in that case with "not a git repository", and the message already names `<docs>/PRD.md`, so a third call adds no information.
 
 ## 2. Design (HOW)
