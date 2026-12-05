@@ -407,9 +407,9 @@ case "$err" in *"which branch HEAD is on"*) c3=ok ;; *) c3=no ;; esac
 
 # 175. #228 — a receipt on an unborn branch. The branch has no commit, so whatever reviewed_sha names
 #      is some other branch's, and the review cannot describe code here. Reached through the
-#      staleness diff, which compares the receipt against a HEAD that does not exist and reads
-#      git's refusal as "nothing changed" — #232's line — so with a CLEAN receipt naming `main`'s
-#      commit, the state comes back empty and the gate would pass. Red against case 173's fix alone.
+#      staleness diff, which has no tip to compare a CLEAN receipt naming `main`'s commit against
+#      and reports `uncompared=` (#232); the gate names the cause, a branch with no commits. Red
+#      against case 173's fix alone, and under "the unborn check accepts only the empty state".
 r=$(make_repo unbornrcpt 1)
 ( cd "$r" && git checkout -q main && mainsha=$(git rev-parse HEAD) \
   && git checkout -q --orphan 13-unborn && mkdir -p .specs/13-unborn \
@@ -2170,6 +2170,69 @@ elif [ "$kept" -ne 2 ]; then
 else
   report "no shipped shell asks for an object when it means a tree" ok
 fi
+
+# 461. #176 AC5 — a review state check_current_branch has no arm for blocks the turn and names
+#      the state. The scan and CI block on it already, through gate_review_state_sentence's
+#      default arm. Every real state has an arm, so the fixture's library is given one that has
+#      none. RED-CAPABLE under "delete the `*)` arm in check_current_branch".
+r=$(make_repo unknownstate 0)
+printf '\ngate_spec_review_state() { printf %%s some-new-state; }\n' >> "$r/hooks/gate-lib.sh"
+out=$(run_gate "$r"); err=$(cat "$TMP/err")
+case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
+case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"'some-new-state'"*"does not recognise"*) c3=ok ;; *) c3=no ;; esac
+[ "$c1$c2$c3" = "okokok" ] && report "a review state the current-branch reader has no arm for blocks" ok \
+  || report "a review state the current-branch reader has no arm for blocks" no "exit=$c1 json=$c2 names-state=$c3 ($out)"
+
+# 462. #232 AC1, AC3 — the staleness diff reads git's status, not whether it printed anything.
+#      `:(globs)` is one letter off `:(glob)`: git exits 128 with nothing on stdout, and nothing
+#      was read as "no reviewable source moved", so a receipt behind a source change passed. The
+#      control is `:(glob)` with a documentation-only commit after the receipt: the diff runs,
+#      succeeds, and the gate stays silent.
+#      RED-CAPABLE under "discard the diff's status in gate_spec_review_state", and the message
+#      half under "delete the `uncompared=*` arm in check_current_branch".
+r=$(make_repo badglobstale 0 ':(globs)src/**/*.txt')
+printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
+( cd "$r" && echo three >> src/main.txt && git commit -qam more ) >/dev/null 2>&1
+out=$(run_gate "$r"); err=$(cat "$TMP/err")
+case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
+case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"could not compare"*) c3=ok ;; *) c3=no ;; esac
+case "$err" in *"- Source globs:"*) c4=ok ;; *) c4=no ;; esac
+case "$err" in *"Invalid pathspec magic 'globs'"*) c5=ok ;; *) c5=no ;; esac
+r=$(make_repo goodglobcurrent 0 ':(glob)src/**/*.txt')
+printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
+( cd "$r" && echo note > NOTES.md && git add NOTES.md && git commit -qm docs ) >/dev/null 2>&1
+ctl=$(run_gate "$r")
+case "$ctl" in *"exit=0"*) c6=ok ;; *) c6=no ;; esac
+[ "$c1$c2$c3$c4$c5$c6" = "okokokokokok" ] && report "a Source globs value git rejects blocks a receipt it cannot compare" ok \
+  || report "a Source globs value git rejects blocks a receipt it cannot compare" no "exit=$c1 json=$c2 says-uncompared=$c3 names-line=$c4 git-reason=$c5 control-silent=$c6 ($out)"
+
+# 463. #232 AC2, AC3 — the same receipt read from another branch by the scan, and by
+#      check-unreviewed-work.sh. Both name the branch and say the comparison could not be made;
+#      under `:(glob)` with no source change after the receipt, both stay silent.
+#      RED-CAPABLE under "discard the diff's status in gate_spec_review_state", and the message
+#      half under "delete the `uncompared=*` arm in gate_review_state_sentence".
+r=$(make_repo badglobscan 1 ':(globs)src/**/*.txt'); mkdir -p "$r/scripts"
+cp "$ROOT/assets/check-unreviewed-work.sh" "$r/scripts/"
+park_spec "$r" 12-parked 0 CLEAN
+( cd "$r" && git checkout -q 12-parked && echo more >> src/main.txt && git commit -qam more \
+  && git checkout -q 9-feature ) >/dev/null 2>&1
+tip=$( cd "$r" && git rev-parse 12-parked )
+out=$(run_gate "$r"); err=$(cat "$TMP/err")
+case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
+case "$err" in *"  12-parked — git could not compare"*"Invalid pathspec magic 'globs'"*) c2=ok ;; *) c2=no ;; esac
+uw=$(run_uw "$r" 12-parked "$tip"); uwerr=$(cat "$TMP/uwerr")
+case "$uw" in *"exit=1"*) c3=ok ;; *) c3=no ;; esac
+case "$uwerr" in *"12-parked — git could not compare"*"- Source globs:"*) c4=ok ;; *) c4=no ;; esac
+r=$(make_repo goodglobscan 1 ':(glob)src/**/*.txt'); mkdir -p "$r/scripts"
+cp "$ROOT/assets/check-unreviewed-work.sh" "$r/scripts/"
+park_spec "$r" 12-parked 0 CLEAN
+tip=$( cd "$r" && git rev-parse 12-parked )
+ctl=$(run_gate "$r"); ctluw=$(run_uw "$r" 12-parked "$tip")
+case "$ctl$ctluw" in *"exit=0"*"exit=0"*) c5=ok ;; *) c5=no ;; esac
+[ "$c1$c2$c3$c4$c5" = "okokokokok" ] && report "the scan and the CI check block a receipt git could not compare" ok \
+  || report "the scan and the CI check block a receipt git could not compare" no "scan=$c1 scan-says=$c2 ci=$c3 ci-says=$c4 controls-silent=$c5 ($out | $uw $uwerr)"
 
 # --- quality-gate.sh -------------------------------------------------------------
 #

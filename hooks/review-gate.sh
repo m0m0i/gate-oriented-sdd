@@ -471,13 +471,15 @@ check_spec_here() {  # <spec dir>
   state=$(gate_spec_review_state "$1" "$head" "$tree")
 
   # An unborn branch has no commit, so a receipt in its working tree cannot describe code on it:
-  # whatever reviewed_sha names is another branch's. Only the empty state needs saying so — every
-  # other receipt state already blocks — and it is empty here because the staleness diff compares
-  # the receipt against a HEAD that does not exist and reads git's refusal as "nothing changed",
-  # which is #232's line. Asked here rather than as a library state because only this reader can
-  # stand on an unborn branch: the scan reads refs, which have tips, and CI reads a pull request's
-  # head. Case 175.
-  if [ -z "$head" ] && [ -z "$state" ] && [ -f "$receipt" ] \
+  # whatever reviewed_sha names is another branch's. Two states need saying so, and every other
+  # receipt state already blocks with a sentence that fits: `uncompared=`, because the staleness
+  # diff has no tip to compare the receipt against, and the empty state, when the receipt records
+  # no reviewed_sha and so equals the tip that is not there. Asked here rather than as a library
+  # state because only this reader can stand on an unborn branch: the scan reads refs, which have
+  # tips, and CI reads a pull request's head. Case 175.
+  unborn_state=no
+  case "$state" in ''|uncompared=*) unborn_state=yes ;; esac
+  if [ -z "$head" ] && [ "$unborn_state" = yes ] && [ -f "$receipt" ] \
        && [ "$(gate_total_tasks "$spec")" -gt 0 ] 2>/dev/null \
        && [ "$(gate_open_tasks "$spec")" -eq 0 ] 2>/dev/null; then
     add_block "Review gate: every task in $spec is ticked and $receipt records a review, but this branch has no commits yet, so that review cannot describe any code on it. Commit the work, run $reviewer on the branch diff, and rewrite $receipt."
@@ -512,6 +514,15 @@ check_spec_here() {  # <spec dir>
     stale=*)
       rest=${state#stale=}
       add_block "Review gate: source changed since the recorded review (${rest%% *}): ${rest#* }. Re-run $reviewer and update $receipt before opening the PR.$note" ;;
+    uncompared=*)
+      # The receipt may well be current: what failed is the comparison, so the remedy is the
+      # line git refused, not a new review. Case 462 (#232).
+      rest=${state#uncompared=}
+      add_block "Review gate: git could not compare the code here with the recorded review (${rest%% *}), so the gate cannot tell whether reviewable source changed since. Git said: ${rest#* }. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause. Correct that line and re-run rather than treating a comparison that never happened as a pass; $receipt stands as it is if no source changed since.$note" ;;
+    *)
+      # A state with no arm above is an answer this reader could not use, and it blocks, as
+      # gate_review_state_sentence's default arm does for the scan and CI. Case 461 (#176).
+      add_block "Review gate: $spec is in review state '$state', which this gate does not recognise, so it cannot tell whether this branch has been reviewed. gate-lib.sh is newer than this hook when that happens. Re-copy the plugin's hooks/ into this project and re-run rather than treating an answer the gate could not read as a pass.$note" ;;
   esac
 }
 

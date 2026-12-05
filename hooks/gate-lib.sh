@@ -1126,6 +1126,7 @@ _gate_read() {  # <ref, empty for the working tree> <path>
 #   verdict=<v>         finished, with a receipt that does not say CLEAN
 #   unresolved-sha=<v>  finished and CLEAN, and <v> is absent or not a commit here
 #   stale=<sha> <files> finished and CLEAN, but reviewable source moved since <sha>
+#   uncompared=<sha> <why>  finished and CLEAN, and git could not compare <sha> with the tip
 gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working tree>]
   _dir=$1; _tip=$2; _ref=${3:-}
 
@@ -1181,7 +1182,18 @@ gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working 
   _globs=$(printf '%s' "$_globs" | tr -d "\"'")
   set -f
   # shellcheck disable=SC2086  # deliberate word-split: one :(glob) pathspec per argument (#1); quoted, case 160 goes red
-  _changed=$(git diff --name-only "$_sha".."$_tip" -- $_globs 2>/dev/null)
+  _changed=$(git diff --name-only "$_sha".."$_tip" -- $_globs 2>/dev/null); _rc=$?
+  # Exit status, never emptiness: a git that refused the comparison prints nothing, and nothing
+  # is also what an unchanged tree prints. `- Source globs:` is consumer-authored, so a pathspec
+  # git rejects reaches this line with nothing damaged, and so does an unborn tip. The reason is
+  # git's own first line, read by a second run on this path only. Case 462 (#232).
+  if [ "$_rc" -ne 0 ]; then
+    # shellcheck disable=SC2086  # the same deliberate word-split as the diff above
+    _why=$(git diff --name-only "$_sha".."$_tip" -- $_globs 2>&1 >/dev/null | head -1)
+    set +f
+    printf 'uncompared=%s %s' "$_sha" "${_why:-git exited $_rc and gave no reason}"
+    return 0
+  fi
   set +f
   [ -z "$_changed" ] && return 0
   printf 'stale=%s %s' "$_sha" "$(echo "$_changed" | tr '\n' ' ')"
@@ -1344,6 +1356,7 @@ gate_review_state_sentence() {  # <state from gate_spec_review_state>
     verdict=*)          printf "the recorded review verdict is '%s', not CLEAN" "${1#verdict=}" ;;
     unresolved-sha=*)   printf "its receipt records reviewed_sha '%s', which cannot be resolved here" "${1#unresolved-sha=}" ;;
     stale=*)            _r=${1#stale=}; printf 'source changed since the review at %s: %s' "${_r%% *}" "${_r#* }" ;;
+    uncompared=*)       _r=${1#uncompared=}; printf "git could not compare its source with the review at %s, so whether reviewable source changed since is unknown. Git said: %s. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause, and correcting that line clears this" "${_r%% *}" "${_r#* }" ;;
     *)                  printf 'it holds finished work with no usable review' ;;
   esac
 }
