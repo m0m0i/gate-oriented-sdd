@@ -32,5 +32,5 @@ None needed. #368's one open design question — verify a sibling checkout, or r
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
-- [ ] T1: regression cases in `scripts/test-gates.sh` — sibling layout passing and stale, a docs directory in no repository, a dirty sibling PRD, and an in-repo subdirectory — run red, then `git -C <docs>` in `assets/check-document-cascade.py` — green (AC1–AC4, AC6)
+- [x] T1: regression cases in `scripts/test-gates.sh` — sibling layout passing and stale, a docs directory in no repository, a dirty sibling PRD, and an in-repo subdirectory — run red, then `git -C <docs>` in `assets/check-document-cascade.py` — green (AC1–AC4, AC6)
 - [ ] T2: `skills/init/references/ci-and-checks.md` names where the commit is read and what CI needs for a sibling checkout; every validator green (AC5, AC6)
