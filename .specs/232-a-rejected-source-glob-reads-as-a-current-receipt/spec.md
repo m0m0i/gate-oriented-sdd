@@ -36,7 +36,7 @@ None needed — requirements were unambiguous. 2026-12-05. The one choice the so
 - Affected files: `hooks/gate-lib.sh`, `hooks/review-gate.sh`, `scripts/test-gates.sh`, and `assets/shipped-texts.json`, rebuilt in each commit that changes a hook (`CONTRIBUTING.md`). `assets/check-unreviewed-work.sh` is unchanged: it reads the sentence. The version bump is a step after the receipt.
 - **Blast radius:**
   - All three readers of the state. Under a line git rejects, every finished spec whose receipt is behind its tip now blocks: the current branch at turn end, each such branch in the scan, and the pull request in CI. The scan includes squash-merged branches not yet deleted, whose skip case 140 already leaves unfired under the same line. Correcting the one line clears all of them.
-  - The scan's and CI's closing paragraphs still say to run the reviewer and write a receipt. A receipt written at the tip does return before the diff, so that advice clears the block until the next commit; the per-branch sentence is what names the line.
+  - The scan's and CI's closing paragraphs still say to run the reviewer and write a receipt, and for this state that advice clears nothing. Both read the receipt from the branch's tree, where a committed receipt cannot name the commit that holds it, so the diff always runs. The per-branch sentence is what names the line; making the closing paragraphs depend on the state is not done here.
   - Any other reason git fails this diff takes the same state: a pathspec outside the repository (measured, exit 128), or an object git cannot get. The message carries git's reason, so it does not claim the line is at fault.
   - A project whose `review-gate.sh` is older than its `gate-lib.sh` has no arm for the new state and passes on the current branch, which is #176 in an installed copy. Claude Code runs both from the plugin, and `init` copies both together on Antigravity, so it takes a hand-mixed install.
 - Why this cannot recur: case 462 is red under "discard the diff's status", so this line cannot return to reading emptiness. The default arm makes the next state added without an arm block, so #176's shape is closed for every later state, not only this one. What stays open is the class: `rg_refs` in `review-gate.sh` is still read by emptiness (#178).
@@ -47,6 +47,7 @@ None needed — requirements were unambiguous. 2026-12-05. The one choice the so
   - "delete the `uncompared=*` arm in `gate_review_state_sentence`": 463 red on its two message halves; the default sentence still blocks.
   - "delete the `*)` arm in `check_current_branch`": 461 red, `{}` and exit 0.
   - "the unborn check accepts only the empty state": 175 red on its message; the block it gives is the `uncompared=` one.
+  - Unpinned: the empty-state half of the unborn check. Narrowed to `uncompared=*` alone, the suite stays green, because case 175's receipt names a commit and so arrives as `uncompared=`. The state that half answers is a CLEAN receipt with no `reviewed_sha` on an unborn branch, and no case builds it.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
