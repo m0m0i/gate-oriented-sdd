@@ -1,5 +1,5 @@
 # Spec: a `- Source globs:` value git rejects makes a stale receipt read as current
-- Slug: 232-a-rejected-source-glob-reads-as-a-current-receipt   Issue: 232, with #176   Type: bug   Status: draft
+- Slug: 232-a-rejected-source-glob-reads-as-a-current-receipt   Issue: 232, with #176   Type: bug   Status: approved
 - Author: m0m0i   Date: 2026-12-05
 
 ## 1. Requirements (WHAT / WHY)
