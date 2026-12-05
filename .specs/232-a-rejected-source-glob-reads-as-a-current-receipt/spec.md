@@ -46,5 +46,5 @@ None needed — requirements were unambiguous. 2026-12-05. The one choice the so
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
 - [x] T1: case 461, a state no arm names blocks on the current branch — red, then the `*)` arm in `check_current_branch` and the rebuilt table — green (AC5)
-- [ ] T2: cases 462 and 463, the rejected-glob pair on the current branch, in the scan and in `check-unreviewed-work.sh` — red, then the status read, the `uncompared=` state, its two arms, the unborn condition and the rebuilt table — green (AC1–AC4)
+- [x] T2: cases 462 and 463, the rejected-glob pair on the current branch, in the scan and in `check-unreviewed-work.sh` — red, then the status read, the `uncompared=` state, its two arms, the unborn condition and the rebuilt table — green (AC1–AC4)
 - [ ] T3: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC6)
