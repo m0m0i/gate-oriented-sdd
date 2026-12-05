@@ -512,6 +512,10 @@ check_spec_here() {  # <spec dir>
     stale=*)
       rest=${state#stale=}
       add_block "Review gate: source changed since the recorded review (${rest%% *}): ${rest#* }. Re-run $reviewer and update $receipt before opening the PR.$note" ;;
+    *)
+      # A state with no arm above is an answer this reader could not use, and it blocks, as
+      # gate_review_state_sentence's default arm does for the scan and CI. Case 461 (#176).
+      add_block "Review gate: $spec is in review state '$state', which this gate does not recognise, so it cannot tell whether this branch has been reviewed. gate-lib.sh is newer than this hook when that happens. Re-copy the plugin's hooks/ into this project and re-run rather than treating an answer the gate could not read as a pass.$note" ;;
   esac
 }
 

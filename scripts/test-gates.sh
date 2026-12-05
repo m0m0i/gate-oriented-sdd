@@ -2171,6 +2171,19 @@ else
   report "no shipped shell asks for an object when it means a tree" ok
 fi
 
+# 461. #176 AC5 — a review state check_current_branch has no arm for blocks the turn and names
+#      the state. The scan and CI block on it already, through gate_review_state_sentence's
+#      default arm. Every real state has an arm, so the fixture's library is given one that has
+#      none. RED-CAPABLE under "delete the `*)` arm in check_current_branch".
+r=$(make_repo unknownstate 0)
+printf '\ngate_spec_review_state() { printf %%s some-new-state; }\n' >> "$r/hooks/gate-lib.sh"
+out=$(run_gate "$r"); err=$(cat "$TMP/err")
+case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
+case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
+case "$err" in *"'some-new-state'"*"does not recognise"*) c3=ok ;; *) c3=no ;; esac
+[ "$c1$c2$c3" = "okokok" ] && report "a review state the current-branch reader has no arm for blocks" ok \
+  || report "a review state the current-branch reader has no arm for blocks" no "exit=$c1 json=$c2 names-state=$c3 ($out)"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
