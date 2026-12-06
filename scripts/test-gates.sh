@@ -2305,6 +2305,19 @@ open_got=$(three_readers "$r")
 [ "$done_got | $open_got" = "2 2 1 | 0 0 0" ] && report "a heading named Tasks is read, not the section numbered 3" ok \
   || report "a heading named Tasks is read, not the section numbered 3" no "finished = $done_got, want 2 2 1; open = $open_got, want 0 0 0"
 
+# 467. #299 AC3 — a fenced code block in the Tasks section holds neither headings nor tasks. A
+#      `# comment` line inside a fence closed the section, so the tasks after it counted zero; a
+#      fenced `- [ ]` example was a task nobody would tick, and the spec stayed open for good.
+#      The fence is built from a variable so that no backtick sits inside a substitution.
+#      RED-CAPABLE under "a line inside a fence is read as any other line".
+fence='```'
+r=$(shaped_repo fence-comment "$(printf '## 3. Tasks\n%ssh\n# run the suite\n%s\n- [x] T1' "$fence" "$fence")")
+after_got=$(three_readers "$r")
+r=$(shaped_repo fence-example "$(printf '## 3. Tasks\n- [x] T1\n  ~~~markdown\n  - [ ] an example, not a task\n  ~~~')")
+example_got=$(three_readers "$r")
+[ "$after_got | $example_got" = "2 2 1 | 2 2 1" ] && report "a fenced block holds neither headings nor tasks" ok \
+  || report "a fenced block holds neither headings nor tasks" no "tasks after a fenced comment = $after_got, a fenced example = $example_got, want 2 2 1 for both"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the

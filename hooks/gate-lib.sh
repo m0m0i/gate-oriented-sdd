@@ -832,7 +832,8 @@ gate_replay() {  # <run dir> <the child's status>
 # The section opens at a heading named Tasks, at any level, with or without a number in front. A
 # spec with no such heading falls back to the heading that starts `3.`. It closes at the next
 # heading of the same or a higher level, so sub-headings stay inside. A task is a list item (`-`,
-# `*`, `+`, `N.` or `N)`) after any spaces or tabs, carrying `[ ]`, `[x]` or `[X]`.
+# `*`, `+`, `N.` or `N)`) after any spaces or tabs, carrying `[ ]`, `[x]` or `[X]`. Nothing
+# inside a fenced code block is a heading or a task (case 467).
 #
 # The scoping is load-bearing. Acceptance criteria are checkboxes too and stay unticked on a
 # shipped spec, so a reader that counted them would block every finished spec forever (case 3).
@@ -852,15 +853,28 @@ gate_tasks_text() {
       H = tolower(t)
       return h
     }
+    # 1 for a line that opens, closes or sits inside a fenced code block. A fence closes at a
+    # run of its own character at least as long as the one that opened it.
+    function fenced(line,   t) {
+      t = line; sub(/^[ \t]+/, "", t)
+      if (FENCE != "") {
+        if (substr(t, 1, length(FENCE)) == FENCE && t ~ /^[`~]+[ \t]*$/) FENCE = ""
+        return 1
+      }
+      if (match(t, /^(```+|~~~+)/)) { FENCE = substr(t, 1, RLENGTH); return 1 }
+      return 0
+    }
     BEGIN { NAMED = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)" }
     { L[NR] = $0 }
     END {
       for (i = 1; i <= NR; i++) {
+        if (fenced(L[i])) { code[i] = 1; continue }
         h = heading(L[i]); if (!h) continue
         lvl[i] = h; txt[i] = H
         if (H ~ NAMED) named = 1
       }
       for (i = 1; i <= NR; i++) {
+        if (i in code) continue
         if (i in lvl) {
           if (tl && lvl[i] <= tl) tl = 0
           if (!tl && (named ? (txt[i] ~ NAMED) : (txt[i] ~ /^3\./))) tl = lvl[i]
