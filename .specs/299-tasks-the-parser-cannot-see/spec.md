@@ -100,7 +100,7 @@ Amended 2026-12-06 after the first review (BLOCKED at `082f5fd`, 2 HIGH): AC10 t
 - [x] T4: a digest case counting an open `*` task under a sub-heading, and a `check-templates.py` case for a deferred task in that shape — red, then both read through the library — green (AC7)
 - [x] T5: the second half of case 175, a CLEAN receipt with no `reviewed_sha` on an unborn branch — green as written, red under "the unborn check accepts only `uncompared=`" (AC8)
 - [x] T6: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC9)
-- [ ] T7: a case with an `awk` on `PATH` that fails for the task reader alone, and a spec holding an invalid byte under a UTF-8 locale — red, then `LC_ALL=C`, the status read, the `tasks-unread=` state and its two arms — green (AC10)
+- [x] T7: a case with an `awk` on `PATH` that fails for the task reader alone, and a spec holding an invalid byte under a UTF-8 locale — red, then `LC_ALL=C`, the status read, the `tasks-unread=` state and its two arms — green (AC10)
 - [ ] T8: cases for a Tasks section inside a closed fence and for a spec wrapped whole in one, with a fenced checkbox under Requirements as the control — red, then fenced task-shaped lines reported as unplaced — green (AC11)
 - [ ] T9: cases for a CRLF spec in the gates and for a lone carriage return in `check-templates.py` — red, then the carriage-return strip and the byte-wise read — green (AC12, AC7)
 - [ ] T10: the mutations for T7 to T9 run and recorded under Design; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)

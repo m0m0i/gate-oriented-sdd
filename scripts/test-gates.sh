@@ -2382,6 +2382,35 @@ case "$(cat "$TMP/dgout")" in
   *) report "the digest counts open tasks through the gates' reader" no "$(grep -F 'active branch' "$TMP/dgout")" ;;
 esac
 
+# 473. #299 AC10 — a reader that does not run to completion is not a spec with nothing written.
+#      The shim is an `awk` that fails for the task reader alone, told by a word only that
+#      program holds, and is the real one for everything else, so the block can still be written.
+#      Every reader blocks and says the tasks could not be read.
+#      RED-CAPABLE under "the reader's exit status is not read", and the message halves under
+#      "delete the `tasks-unread=*` arm" in check_spec_here and in gate_review_state_sentence.
+r=$(shaped_repo reader-dies "$(shape_text star x)")
+mkdir -p "$r/bin"
+printf '#!/bin/sh\ncase "$*" in *unplaced*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v awk)" > "$r/bin/awk"
+chmod +x "$r/bin/awk"
+got=$(PATH="$r/bin:$PATH"; export PATH; three_readers "$r")
+said=''
+for m in branch scan ci; do
+  case "$(cat "$TMP/tr.$m")" in *"could not read"*"tasks"*"exited 2"*) said="$said ok" ;; *) said="$said no" ;; esac
+done
+[ "$got$said" = "2 2 1 ok ok ok" ] && report "a task reader that fails blocks in every reader" ok \
+  || report "a task reader that fails blocks in every reader" no "branch scan ci = $got, want 2 2 1; says the tasks could not be read =$said"
+
+# 474. #299 AC10 — and a byte that is not valid UTF-8 does not make it fail. BWK awk in a UTF-8
+#      locale aborts at such a byte, having printed nothing; the reader runs under LC_ALL=C, so
+#      the finished spec is read and blocks on its missing receipt. Other awks do not abort, so
+#      this half is red-capable where awk is BWK's.
+#      RED-CAPABLE under "the reader runs awk in the inherited locale".
+r=$(shaped_repo reader-bad-byte "$(printf '## 2. Design\nA stray \377 byte.\n\n## 3. Tasks\n- [x] T1')")
+got=$(LC_ALL=en_US.UTF-8; export LC_ALL; three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+[ "$got $said" = "2 2 1 ok" ] && report "an invalid byte in a spec does not stop the task reader" ok \
+  || report "an invalid byte in a spec does not stop the task reader" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the

@@ -847,10 +847,15 @@ gate_replay() {  # <run dir> <the child's status>
 # (cases 468 and 469).
 #
 # Text in, not a path: the same reading serves a file in the working tree and a blob on a branch
-# nobody is standing on (#26). No interval expression and no POSIX character class, so BWK awk
-# and mawk both run it. Cases 464 to 466 (#299).
+# nobody is standing on (#26). No interval expression and no POSIX character class, which mawk
+# lacks. Cases 464 to 466 (#299).
+#
+# Its exit status is awk's, and a caller that decides anything on the output reads it: a reader
+# that died printed nothing, and nothing is what a spec with no task prints. LC_ALL=C because the
+# spec's bytes are its author's, and BWK awk in a UTF-8 locale aborts at the first invalid one.
+# Cases 473 and 474.
 gate_tasks_text() {
-  printf '%s\n' "$1" | awk '
+  printf '%s\n' "$1" | LC_ALL=C awk '
     # The level of a heading line, its lower-cased text left in H; 0 for any other line.
     function heading(line,   t, h) {
       if (line !~ /^ ? ? ?#/) return 0
@@ -1194,6 +1199,7 @@ _gate_read() {  # <ref, empty for the working tree> <path>
 #   stale=<sha> <files> finished and CLEAN, but reviewable source moved since <sha>
 #   uncompared=<sha> <why>  finished and CLEAN, and git could not compare <sha> with the tip
 #   unplaced-task=<n>   no task counted, and line <n> holds a checkbox the reader could not place
+#   tasks-unread=<rc>   the task reader exited <rc>, so what the spec holds is unknown
 gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working tree>]
   _dir=$1; _tip=$2; _ref=${3:-}
 
@@ -1204,7 +1210,9 @@ gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working 
   # One reading, four answers. Open work and nothing written are not the moment to demand a
   # review; a checkbox the reader could not place, where it counted no task, is not "nothing
   # written", and with tasks counted it changes no answer. Cases 468 and 469 (#299).
-  _tasks=$(gate_tasks_text "$_spec")
+  _tasks=$(gate_tasks_text "$_spec"); _rc=$?
+  # Exit status, never emptiness: the arms below read no output as nothing written. Case 473.
+  [ "$_rc" -eq 0 ] || { printf 'tasks-unread=%s' "$_rc"; return 0; }
   case "$_tasks" in
     *' open'*)     return 0 ;;
     *' done'*)     ;;
@@ -1433,6 +1441,7 @@ gate_review_state_sentence() {  # <state from gate_spec_review_state>
     stale=*)            _r=${1#stale=}; printf 'source changed since the review at %s: %s' "${_r%% *}" "${_r#* }" ;;
     uncompared=*)       _r=${1#uncompared=}; printf "git could not compare its source with the review at %s, so whether reviewable source changed since is unknown. Git said: %s. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause, and correcting that line clears this" "${_r%% *}" "${_r#* }" ;;
     unplaced-task=*)    printf "its spec holds no task the gate can read, but line %s looks like one, or opens a code fence that is never closed. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements; moving or rewriting that line clears this" "${1#unplaced-task=}" ;;
+    tasks-unread=*)     printf "the gate could not read its spec's tasks: the reader, an awk program, exited %s, so whether it holds finished work is unknown. An awk that cannot run on this machine is the usual cause" "${1#tasks-unread=}" ;;
     *)                  printf 'it holds finished work with no usable review' ;;
   esac
 }
