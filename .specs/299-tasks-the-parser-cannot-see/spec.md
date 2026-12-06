@@ -1,5 +1,5 @@
 # Spec: a Tasks section the parser cannot see reads as a spec with nothing written
-- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: approved
+- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-06
 
 ## 1. Requirements (WHAT / WHY)
@@ -80,10 +80,10 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
   - Every heading named `Tasks` opens a Tasks section, not only the first. A later `## 4. Tasks for a follow-up` holding an unticked box keeps a spec open that `main` read as finished, in the same way a sub-heading's box does.
   - A draft with a fenced checkbox example outside Requirements, and no task written yet, blocks naming the line (AC11). So does any spec wrapped whole in a code fence, finished or not, until the fence lines are removed.
   - A machine where `awk` cannot run blocks every spec the gates read, as `tasks-unread=`, where `main` passed them all.
-  - A draft with no task whose Requirements fence quotes a heading and then a checkbox blocks, naming the line (AC13).
+  - A draft with no task whose Requirements fence quotes a heading and then a checkbox blocks, naming the line (AC13). A `#` comment in quoted shell is heading-shaped too.
   - A draft with no task whose title is a heading named Tasks, or whose criteria sit under a Requirements heading inside a Tasks section, blocks on its first criterion (AC14). The shipped templates title a spec `# Spec: <title>`.
   - `scripts/check-templates.py` now needs `sh` and `hooks/gate-lib.sh` beside it, in this repository and in its fixtures. It is not shipped.
-- Why this cannot recur: where no task is counted, a checkbox the reader can see outside an exempt place blocks with a line number in place of passing, so the next list shape nobody named does not read as a draft. The digest and the template check lose their copies, so a later change to the rule cannot leave them behind. Two things stay open, both silent on `main` too. The exempt place is the Requirements section, so a task list written under the Requirements heading itself, with no heading the reader recognises between the criteria and the tasks, reads as criteria. And a task list with no checkbox, named under Out of scope.
+- Why this cannot recur: where no task is counted, a checkbox the reader can see outside an exempt place blocks with a line number in place of passing, so the next list shape nobody named does not read as a draft. The digest and the template check lose their copies, so a later change to the rule cannot leave them behind. Two things stay open, both silent on `main` too. The exempt place is the Requirements section, so a task list written under the Requirements heading itself, with no heading the reader recognises between the criteria and the tasks, reads as criteria; a title named Requirements makes the whole document that place, outside any Tasks section. And a task list with no checkbox, named under Out of scope.
 - Version: minor, the next free one when the receipt is written (0.49.0 today). The gates block where they passed.
 - Mutation record: measured on 2026-12-06 on a mirror of the tree at `ab2d675`, one mutation at a time, against cases 11 to 13, 175 and 464 to 472. Unmutated, all pass. Case 464's JSON check and case 467's message check were added afterwards, and the fence mutation was run again with the second.
   - "a task is a hyphen after spaces": 464 and 465 red for star, plus, dot, paren and tab, and 470. The finished shapes still block, as `unplaced-task=`, so 464 is red on its message and 465 on a block where silence is wanted.
@@ -113,6 +113,13 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
   - "a trailing carriage return is part of the line": 476 red on both halves.
   - "the scan reads the spec in text mode": 477 red, the failure being the numbering guard's and not the deferred task on line 9.
   - "a line the reader names is judged whatever it holds": 477 red on its second half, exit 0 for a reader that names a heading.
+- Mutation record, third round: measured on 2026-12-06 on a mirror of the tree at `94463ea`, against cases 11 to 13, 175 and 464 to 480. Unmutated, all pass. The twenty-eight mutations above were run again against the changed reader and each is red in the cases recorded for it. The five below are new.
+  - "a fence under Requirements exempts every line in it": 478 red, silent in every reader.
+  - "three backticks at the start of a line open a fence": 479 red on both halves.
+  - "a line under both headings is a task": 480 red on its first two fixtures, silent in every reader.
+  - "a line under Requirements inside Tasks is exempt": 480 red on its third fixture, silent in every reader.
+  - "Requirements wins wherever both headings hold a line": 480 red on its control, which blocks on the wrong message.
+- Measured after the second round of fixes, at `94463ea`: the review's three fixtures now give line 11 unplaced, `5 unplaced` beside `8 done`, and `7 done`. Over the 101 specs, 100 still read identically and none holds an unplaced line.
 - Measured after the fixes, at `95f895d`: the three reproductions under "After the first review" now give `7 done`, lines 8 and 9 unplaced, and `9 done`. Over the 101 specs, 100 still read identically and none holds an unplaced line, fenced lines included.
 
 ## 3. Tasks (TDD-ordered)
@@ -129,4 +136,4 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
 - [x] T10: the mutations for T7 to T9 run and recorded under Design; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
 - [x] T11: a case for a fence that opens under Requirements and closes after the Tasks section, and for a line that begins with an inline triple-backtick span — red, then the exemption ending at a fenced heading and the stricter fence opener — green (AC13)
 - [x] T12: cases for a title named Tasks over Requirements, for criteria under a Requirements heading inside Tasks, and for tasks under such a heading — red, then Requirements-inside-Tasks read as unplaced — green (AC14, AC5)
-- [ ] T13: the mutations for T11 and T12 run and recorded under Design, the line-number needles tightened; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
+- [x] T13: the mutations for T11 and T12 run and recorded under Design, the line-number needles tightened; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)

@@ -2346,7 +2346,7 @@ for shape in heading marker fence; do
   got=$(three_readers "$r")
   said=''
   for m in branch scan ci; do
-    case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 8 "*) said="$said ok" ;; *) said="$said no" ;; esac
+    case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 8 looks like"*) said="$said ok" ;; *) said="$said no" ;; esac
   done
   [ "$got$said" = "2 2 1 ok ok ok" ] && report "a checkbox the reader cannot place blocks in every reader: $shape" ok \
     || report "a checkbox the reader cannot place blocks in every reader: $shape" no "branch scan ci = $got, want 2 2 1; names line 8 =$said"
@@ -2423,13 +2423,13 @@ r=$(shaped_repo fenced-tasks "$(printf '## 3. Tasks\n%smarkdown\n- [x] T1\n- [x]
 tasks_got=$(three_readers "$r")
 said=''
 for m in branch scan ci; do
-  case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 9 "*) said="$said ok" ;; *) said="$said no" ;; esac
+  case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 9 looks like"*) said="$said ok" ;; *) said="$said no" ;; esac
 done
 r=$(uw_repo fenced-whole 0)
 printf '%smarkdown\n# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
 ( cd "$r" && git add .specs && git commit -qm "spec: fenced whole" ) >/dev/null 2>&1
 whole_got=$(three_readers "$r")
-case "$(cat "$TMP/tr.branch")" in *"no task the gate can read, but line 6 "*) whole_said=ok ;; *) whole_said=no ;; esac
+case "$(cat "$TMP/tr.branch")" in *"no task the gate can read, but line 6 looks like"*) whole_said=ok ;; *) whole_said=no ;; esac
 r=$(uw_repo fenced-requirement 0)
 printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## 1. Requirements\n- Reproduction:\n%s\n- [x] T1\n%s\n\n## 3. Tasks\n<not written yet>\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
 ( cd "$r" && git add .specs && git commit -qm "spec: draft with a fenced reproduction" ) >/dev/null 2>&1
