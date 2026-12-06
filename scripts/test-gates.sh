@@ -420,8 +420,15 @@ out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *"has no commits yet"*) c3=ok ;; *) c3=no ;; esac
-[ "$c1$c2$c3" = "okokok" ] && report "a receipt on an unborn branch blocks, having no commit to describe" ok \
-  || report "a receipt on an unborn branch blocks, having no commit to describe" no "exit=$c1 json=$c2 says-why=$c3 ($out)"
+# The other state the unborn check answers: a CLEAN receipt recording no reviewed_sha equals the
+# tip that is not there, so the library returns the empty state. Red under "the unborn check
+# accepts only `uncompared=`" (#299 AC8).
+printf 'verdict=CLEAN\n' > "$r/.specs/13-unborn/.review-receipt"
+out2=$(run_gate "$r"); err2=$(cat "$TMP/err")
+case "$out2" in *"exit=2"*) c4=ok ;; *) c4=no ;; esac
+case "$err2" in *"has no commits yet"*) c5=ok ;; *) c5=no ;; esac
+[ "$c1$c2$c3$c4$c5" = "okokokokok" ] && report "a receipt on an unborn branch blocks, having no commit to describe" ok \
+  || report "a receipt on an unborn branch blocks, having no commit to describe" no "exit=$c1 json=$c2 says-why=$c3 no-sha-exit=$c4 no-sha-says-why=$c5 ($out | $out2)"
 
 # 176. #233 — a tag that shares a spec branch's name. Git shortens a name only as far as stays
 #      unambiguous, so the scan's short form for a tag-shadowed branch was `heads/12-parked`, and
