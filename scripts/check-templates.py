@@ -274,7 +274,7 @@ GATE_LIB = "hooks/gate-lib.sh"
 TASK_SHAPE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\]")
 
 
-def gate_task_lines(spec: pathlib.Path, raw: bytes) -> list[tuple[int, str]]:
+def gate_task_lines(raw: bytes) -> list[tuple[int, str]]:
     """The lines of `raw` the gates count as tasks, as their own reader reports them.
 
     Raises RuntimeError when the reader cannot be run, prints a line this cannot read, or
@@ -282,23 +282,25 @@ def gate_task_lines(spec: pathlib.Path, raw: bytes) -> list[tuple[int, str]]:
     reader that never ran must not yield it. Cases 472 and 477 (#299).
     """
     try:
+        # The bytes this scan read, on stdin: a second read of the file could differ from them,
+        # and a failed one would be an empty spec with nothing to report.
         run = subprocess.run(
-            ["sh", "-c", '. "$1" && gate_tasks_text "$(cat -- "$2")"', "sh", str(ROOT / GATE_LIB), str(spec)],
+            ["sh", "-c", '. "$1" && gate_tasks_text "$(cat)"', "sh", str(ROOT / GATE_LIB)],
+            input=raw,
             capture_output=True,
-            text=True,
             check=False,
         )
     except OSError as exc:
         raise RuntimeError(f"sh could not be started: {exc}") from exc
     if run.returncode != 0:
-        why = run.stderr.strip().splitlines()[-1:] or ["it gave no reason"]
+        why = run.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["it gave no reason"]
         raise RuntimeError(f"{GATE_LIB} did not run as the task reader (exit {run.returncode}): {why[0]}")
     # Bytes split on newlines alone, as awk splits them. Text mode turns a lone carriage return
     # into a line break, and splitlines() also breaks on form feeds and the Unicode separators;
     # either numbers the lines differently from the reader.
     source = raw.split(b"\n")
     found = []
-    for row in run.stdout.splitlines():
+    for row in run.stdout.decode("ascii", "replace").splitlines():
         number, _, kind = row.partition(" ")
         if not number.isdigit() or kind not in ("open", "done", "unplaced") or not 1 <= int(number) <= len(source):
             raise RuntimeError(f"{GATE_LIB} printed a line this guard cannot read: {row!r}")
@@ -352,7 +354,7 @@ if spec_root.is_dir():
             unreadable.append((str(spec.relative_to(ROOT)), str(exc)))
             continue
         try:
-            task_lines = gate_task_lines(spec, spec_raw)
+            task_lines = gate_task_lines(spec_raw)
         except RuntimeError as exc:
             unrun.append((str(spec.relative_to(ROOT)), str(exc)))
             continue

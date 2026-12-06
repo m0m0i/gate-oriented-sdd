@@ -2506,11 +2506,15 @@ inner_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) inner_said=ok ;; *) inner_said=no ;; esac
 r=$(shaped_repo tasks-under-requirements-heading "$(printf '## Tasks\n### Requirements\n- [x] T1\n- [x] T2')")
 held_got=$(three_readers "$r")
+held_said=''
+for m in branch scan ci; do
+  case "$(cat "$TMP/tr.$m")" in *"under a Requirements heading that is itself inside a Tasks section"*) held_said="$held_said ok" ;; *) held_said="$held_said no" ;; esac
+done
 r=$(whole_spec_repo tasks-in-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n### Tasks\n- [x] T1')")
 ctl_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) ctl_said=ok ;; *) ctl_said=no ;; esac
-[ "$title_got $title_said | $inner_got $inner_said | $held_got | $ctl_got $ctl_said" = "2 2 1 ok | 2 2 1 ok | 2 2 1 | 2 2 1 ok" ] && report "a criterion under Requirements inside Tasks is not a task" ok \
-  || report "a criterion under Requirements inside Tasks is not a task" no "a title named Tasks = $title_got says-no-receipt=$title_said; criteria inside Tasks = $inner_got says-no-receipt=$inner_said; tasks under a Requirements sub-heading = $held_got; Tasks inside Requirements = $ctl_got says-no-receipt=$ctl_said (want 2 2 1 for each, and the receipt message where asked)"
+[ "$title_got $title_said | $inner_got $inner_said | $held_got$held_said | $ctl_got $ctl_said" = "2 2 1 ok | 2 2 1 ok | 2 2 1 ok ok ok | 2 2 1 ok" ] && report "a criterion under Requirements inside Tasks is not a task" ok \
+  || report "a criterion under Requirements inside Tasks is not a task" no "a title named Tasks = $title_got says-no-receipt=$title_said; criteria inside Tasks = $inner_got says-no-receipt=$inner_said; tasks under a Requirements sub-heading = $held_got, names that cause =$held_said; Tasks inside Requirements = $ctl_got says-no-receipt=$ctl_said (want 2 2 1 for each, and the receipt message where asked)"
 
 # 481. #299 AC2 — a sub-heading numbered `1.` inside the Tasks section holds tasks. In a spec
 #      with no heading named Requirements, the `1.` fallback read `### 1. Backend` as the
@@ -2527,6 +2531,26 @@ done_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
 [ "$open_got | $done_got $said" = "0 0 0 | 2 2 1 ok" ] && report "a sub-heading numbered 1 inside Tasks holds tasks" ok \
   || report "a sub-heading numbered 1 inside Tasks holds tasks" no "open = $open_got, want 0 0 0; finished = $done_got says-no-receipt=$said, want 2 2 1 ok"
+
+# 482. #299 — four rules of the reader that no fixture above reaches, asked of gate_tasks_text
+#      itself and compared with the lines it must print.
+#      (a) A second heading named Tasks opens a Tasks section too: its box is a task.
+#      (b) A fence closes only at a run of its own character at least as long as its opener: a
+#          three-backtick line inside a four-backtick fence closes nothing.
+#      (c) The end of the Requirements exemption at a fenced heading lasts for that fence alone:
+#          a checkbox quoted in the next fence is exempt again.
+#      (d) A checkbox with no space after its marker, with nothing in its brackets, or behind a
+#          quote mark is unplaced.
+#      RED-CAPABLE under "only the first heading named Tasks opens a section", "any fence line
+#      closes a fence", "a fenced heading ends the exemption for the rest of the section", and
+#      "a quoted checkbox is not unplaced".
+reads() { ( . "$ROOT/hooks/gate-lib.sh"; gate_tasks_text "$1" | tr '\n' ' ' ); }
+a=$(reads "$(printf '## 3. Tasks\n- [x] T1\n\n## 4. Tasks for later\n- [ ] T2')")
+b=$(reads "$(printf '## 3. Tasks\n%s%smd\n%s\n- [ ] not a task\n%s%s\n- [x] T1' "$fence" '`' "$fence" "$fence" '`')")
+c=$(reads "$(printf '## 1. Requirements\n%s\n# a heading\n%s\n%s\n- [x] quoted\n%s' "$fence" "$fence" "$fence" "$fence")")
+d=$(reads "$(printf '## 3. Tasks\n-[x] T1\n- [] T2\n> - [x] T3')")
+[ "$a|$b|$c|$d" = "2 done 5 open |4 unplaced 6 done ||2 unplaced 3 unplaced 4 unplaced " ] && report "the task reader's remaining rules read as written" ok \
+  || report "the task reader's remaining rules read as written" no "second Tasks heading=[$a] want [2 done 5 open ]; fence length=[$b] want [4 unplaced 6 done ]; exemption per fence=[$c] want []; markerless forms=[$d] want [2 unplaced 3 unplaced 4 unplaced ]"
 
 # --- quality-gate.sh -------------------------------------------------------------
 #
