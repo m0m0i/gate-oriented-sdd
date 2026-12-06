@@ -1,7 +1,7 @@
-reviewed_sha=0411f956f41e52535928e1f8e0340fad59eb28b3
+reviewed_sha=406781831d323ce12dc3f76be75583d3f1812993
 reviewer=gate-sdd-reviewer
 verdict=BLOCKED
 blockers=0
-high=2
-reviewed_at=2026-12-06T07:20:32Z
+high=1
+reviewed_at=2026-12-06T09:05:42Z
 reviewed_by=subagent
