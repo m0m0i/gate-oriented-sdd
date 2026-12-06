@@ -867,14 +867,18 @@ gate_tasks_text() {
       return h
     }
     # 1 for a line that opens, closes or sits inside a fenced code block. A fence closes at a
-    # run of its own character at least as long as the one that opened it.
+    # run of its own character at least as long as the one that opened it. A backtick run with
+    # another backtick later on its line is an inline span and opens nothing (case 479).
     function fenced(line,   t) {
       t = line; sub(/^[ \t]+/, "", t)
       if (FENCE != "") {
         if (substr(t, 1, length(FENCE)) == FENCE && t ~ /^[`~]+[ \t]*$/) FENCE = ""
         return 1
       }
-      if (match(t, /^(```+|~~~+)/)) { FENCE = substr(t, 1, RLENGTH); return 1 }
+      if (match(t, /^(```+|~~~+)/)) {
+        if (substr(t, 1, 1) == "`" && index(substr(t, RLENGTH + 1), "`")) return 0
+        FENCE = substr(t, 1, RLENGTH); return 1
+      }
       return 0
     }
     BEGIN {
@@ -887,7 +891,7 @@ gate_tasks_text() {
     END {
       for (i = 1; i <= NR; i++) {
         was = FENCE
-        if (fenced(L[i])) { code[i] = 1; if (was == "") opened = i; continue }
+        if (fenced(L[i])) { if (was == "") { opened = i; fences++ }; code[i] = fences; continue }
         h = heading(L[i]); if (!h) continue
         lvl[i] = h; txt[i] = H
         if (H ~ TASKS) named_tasks = 1
@@ -898,8 +902,13 @@ gate_tasks_text() {
         if (i in code) {
           # Never a task. The line opening a fence that never closes is unplaced, and so is a
           # task-shaped line unless its fence sits under Requirements alone (cases 468 and 475).
+          # That exemption is for an example quoted there: it ends, for the rest of the fence, at
+          # the first fenced line shaped like a heading, past which the fence may be holding the
+          # document (case 478).
+          if (code[i] != fence) { fence = code[i]; past = 0 }
           if (FENCE != "" && i == opened) print i, "unplaced"
-          else if ((tl || !rl) && L[i] ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/) print i, "unplaced"
+          else if (L[i] ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/) { if (tl || !rl || past) print i, "unplaced" }
+          else if (heading(L[i])) past = 1
           continue
         }
         if (i in lvl) {
@@ -1223,7 +1232,7 @@ gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working 
   case "$_tasks" in
     *' open'*)     return 0 ;;
     *' done'*)     ;;
-    *' unplaced'*) printf 'unplaced-task=%s' "${_tasks%%' unplaced'*}"; return 0 ;;
+    *' unplaced'*) printf 'unplaced-task=%s' "${_tasks%% unplaced*}"; return 0 ;;
     *)             return 0 ;;
   esac
 

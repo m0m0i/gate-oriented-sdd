@@ -2454,6 +2454,40 @@ draft_got=$(three_readers "$r")
 [ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "a CRLF spec reads as the same spec with LF endings" ok \
   || report "a CRLF spec reads as the same spec with LF endings" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
 
+# A whole spec file for 9-feature, committed, with the CI check copied in.
+whole_spec_repo() {  # <name> <the spec's text>
+  _r=$(uw_repo "$1" 0)
+  printf '%s\n' "$2" > "$_r/.specs/9-feature/spec.md"
+  ( cd "$_r" && git add .specs && git commit -qm "spec: rewritten" ) >/dev/null 2>&1
+  echo "$_r"
+}
+
+# 478. #299 AC13 — a fence that opens under Requirements and closes after the Tasks section. The
+#      exemption for a fenced checkbox under Requirements was keyed to where the fence opened,
+#      so the fence hid the Tasks heading and the task under it and nothing was reported. The
+#      exemption ends at the first fenced line shaped like a heading: the criterion on line 8
+#      stays exempt, the task on line 11 is unplaced.
+#      RED-CAPABLE under "a fence under Requirements exempts every line in it".
+r=$(whole_spec_repo fence-from-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- Reproduction:\n%ssh\nsh hooks/review-gate.sh\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s' "$fence" "$fence")")
+got=$(three_readers "$r")
+said=''
+for m in branch scan ci; do
+  case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 11 looks like"*) said="$said ok" ;; *) said="$said no" ;; esac
+done
+[ "$got$said" = "2 2 1 ok ok ok" ] && report "a fence from Requirements does not hide the Tasks section" ok \
+  || report "a fence from Requirements does not hide the Tasks section" no "branch scan ci = $got, want 2 2 1; names line 11 =$said"
+
+# 479. #299 AC13 — a line that begins with an inline triple-backtick span is not a fence. Read as
+#      one it never closed: a finished spec blocked on the wrong message, and a draft blocked.
+#      RED-CAPABLE under "three backticks at the start of a line open a fence".
+r=$(shaped_repo span-done "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n- [x] T1' "$fence" "$fence")")
+done_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+r=$(shaped_repo span-draft "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n<not written yet>' "$fence" "$fence")")
+draft_got=$(three_readers "$r")
+[ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "an inline code span at the start of a line opens no fence" ok \
+  || report "an inline code span at the start of a line opens no fence" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
