@@ -842,9 +842,9 @@ gate_replay() {  # <run dir> <the child's status>
 # starts `1.`, and nothing there is a task or unplaced.
 #
 # Unplaced is what keeps a count of zero from meaning two things: a task-shaped line outside both
-# sections, a checkbox with no list marker or no space after it outside Requirements, or a fence
-# still open at the end of the text. gate_spec_review_state reads it where it counted no task
-# (cases 468 and 469).
+# sections or inside a fence that is not under Requirements alone, a checkbox with no list marker
+# or no space after it outside Requirements, or a fence still open at the end of the text.
+# gate_spec_review_state reads it where it counted no task (cases 468, 469 and 475).
 #
 # Text in, not a path: the same reading serves a file in the working tree and a blob on a branch
 # nobody is standing on (#26). No interval expression and no POSIX character class, which mawk
@@ -893,7 +893,13 @@ gate_tasks_text() {
       }
       # tl and rl: the level of the Tasks and of the Requirements heading the line is under.
       for (i = 1; i <= NR; i++) {
-        if (i in code) continue
+        if (i in code) {
+          # Never a task. The line opening a fence that never closes is unplaced, and so is a
+          # task-shaped line unless its fence sits under Requirements alone (cases 468 and 475).
+          if (FENCE != "" && i == opened) print i, "unplaced"
+          else if ((tl || !rl) && L[i] ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/) print i, "unplaced"
+          continue
+        }
         if (i in lvl) {
           if (tl && lvl[i] <= tl) tl = 0
           if (rl && lvl[i] <= rl) rl = 0
@@ -907,7 +913,6 @@ gate_tasks_text() {
         } else if ((tl || !rl) && L[i] ~ /^[ \t>]*(([-*+]|[0-9]+[.)])[ \t]*)?\[[ xX]?\]([^(]|$)/)
           print i, "unplaced"
       }
-      if (FENCE != "") print opened, "unplaced"
     }'
 }
 
@@ -1440,7 +1445,7 @@ gate_review_state_sentence() {  # <state from gate_spec_review_state>
     unresolved-sha=*)   printf "its receipt records reviewed_sha '%s', which cannot be resolved here" "${1#unresolved-sha=}" ;;
     stale=*)            _r=${1#stale=}; printf 'source changed since the review at %s: %s' "${_r%% *}" "${_r#* }" ;;
     uncompared=*)       _r=${1#uncompared=}; printf "git could not compare its source with the review at %s, so whether reviewable source changed since is unknown. Git said: %s. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause, and correcting that line clears this" "${_r%% *}" "${_r#* }" ;;
-    unplaced-task=*)    printf "its spec holds no task the gate can read, but line %s looks like one, or opens a code fence that is never closed. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements; moving or rewriting that line clears this" "${1#unplaced-task=}" ;;
+    unplaced-task=*)    printf "its spec holds no task the gate can read, but line %s looks like one that sits outside the Tasks section, inside a code fence or without a list marker, or opens a code fence that is never closed. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements; moving or rewriting that line clears this" "${1#unplaced-task=}" ;;
     tasks-unread=*)     printf "the gate could not read its spec's tasks: the reader, an awk program, exited %s, so whether it holds finished work is unknown. An awk that cannot run on this machine is the usual cause" "${1#tasks-unread=}" ;;
     *)                  printf 'it holds finished work with no usable review' ;;
   esac

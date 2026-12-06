@@ -522,7 +522,7 @@ check_spec_here() {  # <spec dir>
     unplaced-task=*)
       # No task counted is "nothing written" only where the spec shows no checkbox the reader
       # could not place. Case 468 (#299).
-      add_block "Review gate: $spec holds no task the gate can read, but line ${state#unplaced-task=} looks like one, or opens a code fence that is never closed, so the gate cannot tell whether this spec holds finished work. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements. Move or rewrite that line and re-run rather than treating a task the gate could not read as a spec with nothing written.$note" ;;
+      add_block "Review gate: $spec holds no task the gate can read, but line ${state#unplaced-task=} looks like one that sits outside the Tasks section, inside a code fence or without a list marker, or opens a code fence that is never closed, so the gate cannot tell whether this spec holds finished work. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements. Move or rewrite that line and re-run rather than treating a task the gate could not read as a spec with nothing written.$note" ;;
     tasks-unread=*)
       # A reader that did not finish said nothing about the spec, and nothing is not "no task".
       # Case 473 (#299).

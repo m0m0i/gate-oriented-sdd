@@ -2411,6 +2411,32 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) 
 [ "$got $said" = "2 2 1 ok" ] && report "an invalid byte in a spec does not stop the task reader" ok \
   || report "an invalid byte in a spec does not stop the task reader" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said"
 
+# 475. #299 AC11 — tasks inside a closed fence. A Tasks section pasted with the template's fence
+#      counted no task and, the fence being closed, reported nothing: silent, where the reader
+#      before #299 counted inside fences and blocked. Where no task is counted, a task-shaped
+#      line in a fence is unplaced. A spec wrapped whole in a fence has no headings either, so
+#      it blocks on its first checkbox, the criterion on line 6. The control is a draft whose
+#      only fenced checkbox sits under Requirements.
+#      RED-CAPABLE under "a line inside a fence is never unplaced", and the control under "a
+#      fenced checkbox under Requirements is unplaced".
+r=$(shaped_repo fenced-tasks "$(printf '## 3. Tasks\n%smarkdown\n- [x] T1\n- [x] T2\n%s' "$fence" "$fence")")
+tasks_got=$(three_readers "$r")
+said=''
+for m in branch scan ci; do
+  case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 9 "*) said="$said ok" ;; *) said="$said no" ;; esac
+done
+r=$(uw_repo fenced-whole 0)
+printf '%smarkdown\n# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
+( cd "$r" && git add .specs && git commit -qm "spec: fenced whole" ) >/dev/null 2>&1
+whole_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no task the gate can read, but line 6 "*) whole_said=ok ;; *) whole_said=no ;; esac
+r=$(uw_repo fenced-requirement 0)
+printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## 1. Requirements\n- Reproduction:\n%s\n- [x] T1\n%s\n\n## 3. Tasks\n<not written yet>\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
+( cd "$r" && git add .specs && git commit -qm "spec: draft with a fenced reproduction" ) >/dev/null 2>&1
+draft_got=$(three_readers "$r")
+[ "$tasks_got$said | $whole_got $whole_said | $draft_got" = "2 2 1 ok ok ok | 2 2 1 ok | 0 0 0" ] && report "tasks inside a closed fence block where none is counted" ok \
+  || report "tasks inside a closed fence block where none is counted" no "fenced Tasks = $tasks_got, names line 9 =$said; a spec fenced whole = $whole_got names-line-6=$whole_said (want 2 2 1 for both); a fenced checkbox under Requirements = $draft_got, want 0 0 0"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
