@@ -1,5 +1,5 @@
 # Spec: a Tasks section the parser cannot see reads as a spec with nothing written
-- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: approved
+- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-06
 
 ## 1. Requirements (WHAT / WHY)
@@ -35,7 +35,7 @@ None needed on what must hold: the issue's Expected is unambiguous, and the meas
   - **A task line.** Optional spaces or tabs, a list marker (`-`, `*`, `+`, `N.`, `N)`), spaces or tabs, then `[ ]`, `[x]` or `[X]`.
   - **Fences.** A line opening a backtick or tilde fence starts a block that ends at a closing fence of the same character and at least the same length; nothing inside is a heading or a task. **Beyond the issue:** measured as two more doors of the same root cause (below), and the sub-heading rule and AC4 are both wrong without it.
   - **Requirements.** A heading named `Requirements` or `Acceptance criteria`, else the one that starts `1.`, with the same closing rule. Checkboxes there are never tasks and never unplaced.
-  - **Unplaced.** A task line outside both sections, a checkbox with no marker or no space after its marker (`[x] T1`, `-[x] T1`, `- [] T1`) outside Requirements, or a fence still open at the end of the file. The reader reports the first.
+  - **Unplaced.** A task line outside both sections, a checkbox with no marker or no space after its marker (`[x] T1`, `-[x] T1`, `- [] T1`) outside Requirements, or a fence still open at the end of the file. The reader reports each, and the state names the first.
   - `gate_spec_review_state` gains one state, `unplaced-task=<line number>`, printed where it returns the empty state for a zero total today. **Narrower than the issue:** the candidate fix blocks on any uncounted checkbox outside section 1. With tasks counted, the verdict does not depend on the stray line (the spec is open, or it is finished and the receipt is asked for), so blocking there would add only false blocks, on a design checklist or a follow-up list under a later heading.
   - `check_current_branch` and `gate_review_state_sentence` each gain an `unplaced-task=*` arm: the spec has no task the gate can read, yet line N looks like one; a task is a checkbox list item under a heading named Tasks, and acceptance criteria belong under Requirements. The state carries the line's number and not its text, which is author-controlled and would need truncating inside a JSON reason.
   - `hooks/steering-digest.sh:96` drops its private copy of the section rule and calls `gate_open_tasks_text`.
@@ -47,6 +47,7 @@ None needed on what must hold: the issue's Expected is unambiguous, and the meas
   - A fenced `# run the suite` before the tasks: 0 / 0 on `main`, silent. A fenced `- [ ]` example after a ticked task: 2 / 1 on `main`, open forever.
   - A fence left open before a ticked task reads 1 / 0 on `main`, because `main` counts inside fences. Skipping fences alone would turn that into 0 / 0, which is why an open fence is unplaced and not ignored.
   - This repository's 100 specs under `.specs/`: 99 read identically, one counts 7 tasks where `main` counts 6 (all ticked, verdict unchanged), and none holds an unplaced line, counted or not.
+  - Measured again with the shipped `gate_tasks_text` at `ab2d675`, over the 101 specs the tree then held: 100 read identically, the same one differs in the same way, and none holds an unplaced line.
 - Affected files: `hooks/gate-lib.sh`, `hooks/review-gate.sh`, `hooks/steering-digest.sh`, `scripts/check-templates.py`, `scripts/test-gates.sh`, and `assets/shipped-texts.json`, rebuilt in each commit that changes a hook (`CONTRIBUTING.md`). `assets/check-unreviewed-work.sh` is unchanged: it reads the sentence. The version bump is a step after the receipt.
 - **Blast radius:**
   - Every finished, unreviewed spec in a shape AC1 names starts blocking, on its branch, in the scan and in CI. That is the fix. The scan includes branches merged by squash and not yet deleted only where their skip does not fire, as today.
@@ -58,6 +59,24 @@ None needed on what must hold: the issue's Expected is unambiguous, and the meas
   - `scripts/check-templates.py` now needs `sh` and `hooks/gate-lib.sh` beside it, in this repository and in its fixtures. It is not shipped.
 - Why this cannot recur: zero no longer has two meanings wherever the spec shows a checkbox, so the next shape nobody listed blocks with a line number in place of passing. The digest and the template check lose their copies, so a later change to the rule cannot leave them behind. What stays open is named under Out of scope: a task list with no checkbox.
 - Version: minor, the next free one when the receipt is written (0.49.0 today). The gates block where they passed.
+- Mutation record: measured on 2026-12-06 on a mirror of the tree at `ab2d675`, one mutation at a time, against cases 11 to 13, 175 and 464 to 472. Unmutated, all pass. Case 464's JSON check and case 467's message check were added afterwards, and the fence mutation was run again with the second.
+  - "a task is a hyphen after spaces": 464 and 465 red for star, plus, dot, paren and tab, and 470. The finished shapes still block, as `unplaced-task=`, so 464 is red on its message and 465 on a block where silence is wanted.
+  - "the section closes at any heading": 464 and 465 red for subheadings, and 470.
+  - "the section opens at `3.` only": 464 and 465 red for named and renumbered, and 466.
+  - "an unticked task is a hyphen after spaces": 465 red for star, plus, dot, paren and tab, and 470.
+  - "the heading numbered `3.` is read beside one named Tasks": 466 red on its finished half.
+  - "a line inside a fence is read as any other line": 467 red on both halves, and 468 for its fence shape.
+  - "a spec with no task counted is a draft": 468 red for all three shapes, silent in every reader.
+  - "delete the `unplaced-task=*` arm in `check_current_branch`": 468 red on the branch's message; the default arm still blocks.
+  - "delete the `unplaced-task=*` arm in `gate_review_state_sentence`": 468 red on the scan's and the CI check's message; the default sentence still blocks.
+  - "a task-shaped line outside both sections is not unplaced", "a checkbox with no list marker is not unplaced" and "a fence still open at the end is ignored": 468 red for its heading, marker and fence shape respectively, each silent in every reader.
+  - "Requirements is the heading numbered `1.` only": 469 red on its draft, which blocks.
+  - "a checkbox under Requirements is unplaced": cases 11 and 12 red, and 468 and 469.
+  - "an unplaced line is reported whatever was counted": 469 red on both of its stray-box halves, and 466 on its open half.
+  - "the digest counts hyphens under `3.` itself": 470 red, "0 task(s) still open".
+  - "the scan parses `- [ ]` under `## 3. Tasks` itself": 471 red on every accusing fixture, and 472.
+  - "a reader that fails yields no task lines": 472 red, both fixtures exit 0.
+  - "the unborn check accepts only `uncompared=`": 175 red on its second half, `{}` and exit 0.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
@@ -66,4 +85,4 @@ None needed on what must hold: the issue's Expected is unambiguous, and the meas
 - [x] T3: cases for the three unplaced shapes in all three readers, with AC5's drafts as controls — red, then the `unplaced-task=` state and its two arms — green (AC4, AC5)
 - [x] T4: a digest case counting an open `*` task under a sub-heading, and a `check-templates.py` case for a deferred task in that shape — red, then both read through the library — green (AC7)
 - [x] T5: the second half of case 175, a CLEAN receipt with no `reviewed_sha` on an unborn branch — green as written, red under "the unborn check accepts only `uncompared=`" (AC8)
-- [ ] T6: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC9)
+- [x] T6: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC9)

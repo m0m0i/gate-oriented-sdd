@@ -2254,10 +2254,11 @@ shaped_repo() {  # <name> <the spec below its Requirements section>
   echo "$_r"
 }
 
-# Prints "<branch exit> <scan exit> <ci exit>" and leaves each reader's message in $TMP/tr.*.
+# Prints "<branch exit> <scan exit> <ci exit>" and leaves each reader's message in $TMP/tr.*, the
+# branch's stdout, where the JSON channel is, in $TMP/tr.branch.out.
 three_readers() {  # <repo>
   _tip=$( cd "$1" && git rev-parse 9-feature )
-  _b=$(run_gate "$1"); cp "$TMP/err" "$TMP/tr.branch"
+  _b=$(run_gate "$1"); cp "$TMP/err" "$TMP/tr.branch"; printf '%s\n' "$_b" > "$TMP/tr.branch.out"
   _c=$(run_uw "$1" 9-feature "$_tip"); cp "$TMP/uwerr" "$TMP/tr.ci"
   ( cd "$1" && git checkout -q main ) >/dev/null 2>&1
   _s=$(run_gate "$1"); cp "$TMP/err" "$TMP/tr.scan"
@@ -2293,8 +2294,9 @@ for shape in subheadings star plus dot paren tab named renumbered; do
   r=$(shaped_repo "shape-$shape-done" "$(shape_text "$shape" x)")
   got=$(three_readers "$r")
   case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
-  [ "$got $said" = "2 2 1 ok" ] && report "finished tasks block in every reader: $shape" ok \
-    || report "finished tasks block in every reader: $shape" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said"
+  case "$(cat "$TMP/tr.branch.out")" in *'"decision":"continue"'*) json=ok ;; *) json=no ;; esac
+  [ "$got $said $json" = "2 2 1 ok ok" ] && report "finished tasks block in every reader: $shape" ok \
+    || report "finished tasks block in every reader: $shape" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said json=$json"
   r=$(shaped_repo "shape-$shape-open" "$(shape_text "$shape" ' ')")
   got=$(three_readers "$r")
   [ "$got" = "0 0 0" ] && report "an open task stays silent in every reader: $shape" ok \
@@ -2320,10 +2322,13 @@ open_got=$(three_readers "$r")
 fence='```'
 r=$(shaped_repo fence-comment "$(printf '## 3. Tasks\n%ssh\n# run the suite\n%s\n- [x] T1' "$fence" "$fence")")
 after_got=$(three_readers "$r")
+# The message as well as the exits: with the fence unread, the task after it is unplaced, and
+# case 468's block would stand in for the one this case is about.
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
 r=$(shaped_repo fence-example "$(printf '## 3. Tasks\n- [x] T1\n  ~~~markdown\n  - [ ] an example, not a task\n  ~~~')")
 example_got=$(three_readers "$r")
-[ "$after_got | $example_got" = "2 2 1 | 2 2 1" ] && report "a fenced block holds neither headings nor tasks" ok \
-  || report "a fenced block holds neither headings nor tasks" no "tasks after a fenced comment = $after_got, a fenced example = $example_got, want 2 2 1 for both"
+[ "$after_got $said | $example_got" = "2 2 1 ok | 2 2 1" ] && report "a fenced block holds neither headings nor tasks" ok \
+  || report "a fenced block holds neither headings nor tasks" no "tasks after a fenced comment = $after_got says-no-receipt=$said, a fenced example = $example_got, want 2 2 1 for both"
 
 # 468. #299 AC4 — where the reader counts no task, a checkbox it could not place is not "nothing
 #      written". Three shapes, each on line 8 of the fixture: a task under a heading neither
