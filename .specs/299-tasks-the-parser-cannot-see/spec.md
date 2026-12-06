@@ -1,5 +1,5 @@
 # Spec: a Tasks section the parser cannot see reads as a spec with nothing written
-- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: done
+- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: approved
 - Author: m0m0i   Date: 2026-12-06
 
 ## 1. Requirements (WHAT / WHY)
@@ -33,9 +33,10 @@
 ### Clarifications
 None needed on what must hold: the issue's Expected is unambiguous, and the measurements under Design settle which shapes the reader misses. 2026-12-06. Where Design goes beyond the issue's candidate fix or narrows it, the bullet says so, for the maintainer to accept or strike with the spec.
 
-Amended twice on 2026-12-06, each time in a commit of its own before the code it judges. AC1 to AC9 are as approved, byte for byte.
+Amended three times on 2026-12-06, each time in a commit of its own before the code it judges. AC1 to AC9 are as approved, byte for byte.
 - After the first review (BLOCKED at `082f5fd`, 2 HIGH): new are AC10 to AC12, the "After the first review" bullet under Design, three Blast radius bullets (every heading named Tasks, a fenced example in a draft, a machine with no `awk`) and T7 to T10. Rewritten is the Blast radius bullet on `awk` dialects, which claimed CI proved `mawk`. Corrected in three approved Design bullets are two function names (`check_spec_here`, `gate_open_tasks`) and "the reader reports the first" unplaced line, which is each.
 - After the second review (BLOCKED at `f1a3489`, 2 HIGH): new are AC13 and AC14, the "After the second review" bullet under Design, two Blast radius bullets and T11 to T13. Rewritten are "Why this cannot recur", which claimed more than the reader does, and the clause saying every other `awk` call in the library runs under `LC_ALL=C`.
+- After the third review (BLOCKED at `0411f95`, 2 HIGH): new are the "After the third review" bullet under Design and T14 to T16. No criterion is added: T14 restores AC2, which the second round's fix broke for one shape. T15 is not designed. Whether its shapes are closed in code or accepted in writing is the maintainer's decision, and it stays an open task until that is made.
 
 ## 2. Design (HOW)
 - Fix approach, and why this rather than the narrower or wider fix:
@@ -63,6 +64,9 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
   - **A fence opener.** A line that begins with three backticks and holds another backtick later is an inline code span, not a fence, as in Markdown. Read as a fence it usually never closed, and it was the one way into the first shape that needs no author error.
   - The state's line number is cut from the reader's output with `${_tasks%% unplaced*}`, with no quotes inside the expansion, and the cases match "line N looks like", so a mis-extracted number cannot pass them.
   - Measured on 2026-12-06 against the reader at `f1a3489`, by calling `gate_tasks_text` on the review's fixtures: the fence that opens under Requirements and closes after the Tasks section gives no output; the title named Tasks gives `5 open` and `8 done`, the criterion counted as open work; a line beginning with an inline triple-backtick span gives its own line and a later task as unplaced.
+- After the third review, which found one false block the second round's fix introduced and one more silent shape:
+  - **A sub-heading numbered `1.` inside Tasks.** Where no heading is named Requirements, the `1.` fallback applied inside an open Tasks section too, so `### 1. Backend` under `## 3. Tasks` was read as a Requirements heading and, since `94463ea`, its tasks were unplaced: a spec with open work blocked, with a message whose causes were all untrue. The fallback is honoured only where no Tasks section is open. A heading named Requirements inside Tasks is unchanged (AC14).
+  - **Undecided, T15.** Measured against the reader at `0411f95`, each silent here where `main` counts one task and blocks: a Tasks heading inside a closed fence under Requirements with its tasks after the fence; and a title named Requirements over tasks under `## 3. Implementation` beside another heading named Tasks that holds no checkbox. Also a title named Tasks, under which an unticked checkbox anywhere outside a nested Requirements heading counts as open work. Each needs an author error or a title off the shipped template. "Why this cannot recur" says what stays open is silent on `main` too, and for these three that is false until T15 is settled either way.
 - Measured, 2026-12-06, on `main` at `0f9aea9`, the reader at `gate-lib.sh:839-856` beside a prototype of the one above (macOS `awk` 20200816, under `sh` and `dash`; each spec finished, total / open as the reader counts them):
   - The issue's rows: `### Phase 1` and `### Phase 2`, `*`, `+`, `1.`, tab indentation and `## Tasks` each read 0 / 0 on `main` and 1 or 2 / 0 in the prototype. `1)` and `## 4. Tasks` read the same way.
   - A fenced `# run the suite` before the tasks: 0 / 0 on `main`, silent. A fenced `- [ ]` example after a ticked task: 2 / 1 on `main`, open forever.
@@ -137,3 +141,6 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
 - [x] T11: a case for a fence that opens under Requirements and closes after the Tasks section, and for a line that begins with an inline triple-backtick span — red, then the exemption ending at a fenced heading and the stricter fence opener — green (AC13)
 - [x] T12: cases for a title named Tasks over Requirements, for criteria under a Requirements heading inside Tasks, and for tasks under such a heading — red, then Requirements-inside-Tasks read as unplaced — green (AC14, AC5)
 - [x] T13: the mutations for T11 and T12 run and recorded under Design, the line-number needles tightened; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
+- [ ] T14: a case for `### 1. Backend` under `## 3. Tasks` in a spec with no heading named Requirements, open and finished — red, then the `1.` fallback honoured only outside a Tasks section — green (AC2, AC1)
+- [ ] T15: the three shapes under "Undecided" — a case for each that is closed in code, red then green, or the decision to accept them recorded in Blast radius and "Why this cannot recur" corrected (AC13, AC14)
+- [ ] T16: the `unplaced-task=` messages name a Requirements heading inside a Tasks section as a cause; Design's Requirements bullet and Blast radius say what the reader now does; the mutations for T14 and T15 recorded; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC4, AC9)
