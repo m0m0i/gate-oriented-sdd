@@ -2488,6 +2488,30 @@ draft_got=$(three_readers "$r")
 [ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "an inline code span at the start of a line opens no fence" ok \
   || report "an inline code span at the start of a line opens no fence" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
 
+# 480. #299 AC14 — a Requirements heading inside a section named Tasks. A line under both
+#      headings was read as a task, so an unticked criterion counted as open work and the spec
+#      never armed: under a title named Tasks, and under `### Acceptance criteria` inside
+#      `## Tasks`. There a checkbox is neither a task nor exempt. Not exempt, because a
+#      sub-heading named Requirements can hold the tasks themselves, and those must still block.
+#      The control is the other nesting, `### Tasks` under Requirements, where Tasks is the
+#      inner heading and its lines are tasks.
+#      RED-CAPABLE under "a line under both headings is a task", the third fixture under "a line
+#      under Requirements inside Tasks is exempt", and the control under "Requirements wins
+#      wherever both headings hold a line".
+r=$(whole_spec_repo tasks-title "$(printf '# Tasks: bulk complete\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n\n## 3. Tasks\n- [x] T1')")
+title_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) title_said=ok ;; *) title_said=no ;; esac
+r=$(shaped_repo criteria-in-tasks "$(printf '## Tasks\n### Acceptance criteria\n- [ ] **AC2:** another criterion, left unticked.\n### Work\n- [x] T1')")
+inner_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) inner_said=ok ;; *) inner_said=no ;; esac
+r=$(shaped_repo tasks-under-requirements-heading "$(printf '## Tasks\n### Requirements\n- [x] T1\n- [x] T2')")
+held_got=$(three_readers "$r")
+r=$(whole_spec_repo tasks-in-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n### Tasks\n- [x] T1')")
+ctl_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) ctl_said=ok ;; *) ctl_said=no ;; esac
+[ "$title_got $title_said | $inner_got $inner_said | $held_got | $ctl_got $ctl_said" = "2 2 1 ok | 2 2 1 ok | 2 2 1 | 2 2 1 ok" ] && report "a criterion under Requirements inside Tasks is not a task" ok \
+  || report "a criterion under Requirements inside Tasks is not a task" no "a title named Tasks = $title_got says-no-receipt=$title_said; criteria inside Tasks = $inner_got says-no-receipt=$inner_said; tasks under a Requirements sub-heading = $held_got; Tasks inside Requirements = $ctl_got says-no-receipt=$ctl_said (want 2 2 1 for each, and the receipt message where asked)"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the

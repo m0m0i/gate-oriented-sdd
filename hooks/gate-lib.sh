@@ -839,7 +839,8 @@ gate_replay() {  # <run dir> <the child's status>
 # The scoping is load-bearing. Acceptance criteria are checkboxes too and stay unticked on a
 # shipped spec, so a reader that counted them would block every finished spec forever (case 3).
 # They sit under a heading named Requirements or Acceptance criteria, else under the heading that
-# starts `1.`, and nothing there is a task or unplaced.
+# starts `1.`, and nothing there is a task or unplaced, unless that heading is itself inside a
+# Tasks section, where a checkbox is unplaced.
 #
 # Unplaced is what keeps a count of zero from meaning two things: a task-shaped line outside both
 # sections or inside a fence that is not under Requirements alone, a checkbox with no list marker
@@ -898,6 +899,9 @@ gate_tasks_text() {
         if (H ~ REQS) named_reqs = 1
       }
       # tl and rl: the level of the Tasks and of the Requirements heading the line is under.
+      # Under both, the inner heading decides. Tasks inside Requirements holds tasks. Requirements
+      # inside Tasks holds neither tasks nor exempt lines: a criterion there must not count as
+      # open work, and a task there must not vanish (case 480).
       for (i = 1; i <= NR; i++) {
         if (i in code) {
           # Never a task. The line opening a fence that never closes is unplaced, and so is a
@@ -919,8 +923,8 @@ gate_tasks_text() {
           continue
         }
         if (match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/)) {
-          if (tl) print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
-          else if (!rl) print i, "unplaced"
+          if (tl && !(rl > tl)) print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
+          else if (tl || !rl) print i, "unplaced"
         } else if ((tl || !rl) && L[i] ~ /^[ \t>]*(([-*+]|[0-9]+[.)])[ \t]*)?\[[ xX]?\]([^(]|$)/)
           print i, "unplaced"
       }

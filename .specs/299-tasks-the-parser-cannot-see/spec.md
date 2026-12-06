@@ -128,5 +128,5 @@ Amended twice on 2026-12-06, each time in a commit of its own before the code it
 - [x] T9: cases for a CRLF spec in the gates and for a lone carriage return in `check-templates.py` — red, then the carriage-return strip and the byte-wise read — green (AC12, AC7)
 - [x] T10: the mutations for T7 to T9 run and recorded under Design; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
 - [x] T11: a case for a fence that opens under Requirements and closes after the Tasks section, and for a line that begins with an inline triple-backtick span — red, then the exemption ending at a fenced heading and the stricter fence opener — green (AC13)
-- [ ] T12: cases for a title named Tasks over Requirements, for criteria under a Requirements heading inside Tasks, and for tasks under such a heading — red, then Requirements-inside-Tasks read as unplaced — green (AC14, AC5)
+- [x] T12: cases for a title named Tasks over Requirements, for criteria under a Requirements heading inside Tasks, and for tasks under such a heading — red, then Requirements-inside-Tasks read as unplaced — green (AC14, AC5)
 - [ ] T13: the mutations for T11 and T12 run and recorded under Design, the line-number needles tightened; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
