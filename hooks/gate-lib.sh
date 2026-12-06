@@ -826,33 +826,65 @@ gate_replay() {  # <run dir> <the child's status>
   _gate_block_exit
 }
 
-# Emit a spec's Tasks section ONLY — section 3, up to the next heading.
+# What is a task: the one reader of a spec's Tasks section. Prints one line per task, in file
+# order: `<line number> open` for an unticked one, `<line number> done` for a ticked one.
 #
-# The scoping is the load-bearing part. Acceptance criteria are checkboxes too, and on a
-# shipped spec they are commonly left unticked; counting those as open work would make the
-# gate fire forever on every finished spec, which is how a gate earns being switched off.
-# Both counters below scope through here so they can never disagree about what a task is.
+# The section opens at a heading named Tasks, at any level, with or without a number in front. A
+# spec with no such heading falls back to the heading that starts `3.`. It closes at the next
+# heading of the same or a higher level, so sub-headings stay inside. A task is a list item (`-`,
+# `*`, `+`, `N.` or `N)`) after any spaces or tabs, carrying `[ ]`, `[x]` or `[X]`.
 #
-# Text in rather than a path, because since #26 the same reading has to serve two sources: a
-# file in the working tree, and a blob on a branch nobody is standing on. The file wrappers
-# below keep every existing caller unchanged.
-_gate_tasks_section_text() {
-  printf '%s\n' "$1" | awk '/^#+ *3\./ {f=1; next} /^#+ /{f=0} f'
+# The scoping is load-bearing. Acceptance criteria are checkboxes too and stay unticked on a
+# shipped spec, so a reader that counted them would block every finished spec forever (case 3).
+#
+# Text in, not a path: the same reading serves a file in the working tree and a blob on a branch
+# nobody is standing on (#26). No interval expression and no POSIX character class, so BWK awk
+# and mawk both run it. Cases 464 to 466 (#299).
+gate_tasks_text() {
+  printf '%s\n' "$1" | awk '
+    # The level of a heading line, its lower-cased text left in H; 0 for any other line.
+    function heading(line,   t, h) {
+      if (line !~ /^ ? ? ?#/) return 0
+      t = line; sub(/^ +/, "", t)
+      match(t, /^#+/); h = RLENGTH; t = substr(t, h + 1)
+      if (h > 6 || !(t == "" || t ~ /^[ \t]/ || t ~ /^3\./)) return 0
+      sub(/^[ \t]+/, "", t); sub(/[ \t#]+$/, "", t)
+      H = tolower(t)
+      return h
+    }
+    BEGIN { NAMED = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)" }
+    { L[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        h = heading(L[i]); if (!h) continue
+        lvl[i] = h; txt[i] = H
+        if (H ~ NAMED) named = 1
+      }
+      for (i = 1; i <= NR; i++) {
+        if (i in lvl) {
+          if (tl && lvl[i] <= tl) tl = 0
+          if (!tl && (named ? (txt[i] ~ NAMED) : (txt[i] ~ /^3\./))) tl = lvl[i]
+          continue
+        }
+        if (tl && match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/))
+          print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
+      }
+    }'
 }
 
-# Count UNTICKED checkboxes: how much work is left.
+# Count UNTICKED tasks: how much work is left.
 gate_open_tasks_text() {
-  _gate_tasks_section_text "$1" | grep -c '^ *- \[ \]'
+  gate_tasks_text "$1" | grep -c ' open$'
 }
 
-# Count ALL checkboxes in a spec's Tasks section, ticked or not.
+# Count ALL tasks, ticked or not.
 #
-# gate_open_tasks returning 0 is ambiguous, and the two meanings are opposites: "every task
-# is done" and "no task was ever written". Reading the second as the first blocks a spec that
-# is still being drafted, which is the state `spec` step 3 tells the author to create. A
-# caller needs both counts to tell them apart.
+# An open count of 0 is ambiguous, and the two meanings are opposites: "every task is done" and
+# "no task was ever written". Reading the second as the first blocks a spec that is still being
+# drafted, which is the state `spec` step 3 tells the author to create. A caller needs both
+# counts to tell them apart (#8).
 gate_total_tasks_text() {
-  _gate_tasks_section_text "$1" | grep -c '^ *- \[[ xX]\]'
+  gate_tasks_text "$1" | grep -c -e ' open$' -e ' done$'
 }
 
 # The file forms, kept because a project's own scripts may source this library and ask about a

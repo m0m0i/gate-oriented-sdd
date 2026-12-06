@@ -2234,6 +2234,77 @@ case "$ctl$ctluw" in *"exit=0"*"exit=0"*) c5=ok ;; *) c5=no ;; esac
 [ "$c1$c2$c3$c4$c5" = "okokokokok" ] && report "the scan and the CI check block a receipt git could not compare" ok \
   || report "the scan and the CI check block a receipt git could not compare" no "scan=$c1 scan-says=$c2 ci=$c3 ci-says=$c4 controls-silent=$c5 ($out | $uw $uwerr)"
 
+# --- the task reader, in all three readers of the review state (#299) -------------
+#
+# One spec per Tasks shape, asked of the branch it is on, of the scan from `main`, and of
+# check-unreviewed-work.sh. "2 2 1" is a block in each; "0 0 0" is silence in each.
+
+# A 9-feature repository whose spec ends in the given text, committed, with the CI check copied in.
+shaped_repo() {  # <name> <the spec below its Requirements section>
+  _r=$(uw_repo "$1" 0)
+  printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** an acceptance criterion, deliberately left unticked.\n\n%s\n' "$2" > "$_r/.specs/9-feature/spec.md"
+  ( cd "$_r" && git add .specs && git commit -qm "spec: reshaped" ) >/dev/null 2>&1
+  echo "$_r"
+}
+
+# Prints "<branch exit> <scan exit> <ci exit>" and leaves each reader's message in $TMP/tr.*.
+three_readers() {  # <repo>
+  _tip=$( cd "$1" && git rev-parse 9-feature )
+  _b=$(run_gate "$1"); cp "$TMP/err" "$TMP/tr.branch"
+  _c=$(run_uw "$1" 9-feature "$_tip"); cp "$TMP/uwerr" "$TMP/tr.ci"
+  ( cd "$1" && git checkout -q main ) >/dev/null 2>&1
+  _s=$(run_gate "$1"); cp "$TMP/err" "$TMP/tr.scan"
+  ( cd "$1" && git checkout -q 9-feature ) >/dev/null 2>&1
+  printf '%s %s %s' "${_b##*exit=}" "${_s##*exit=}" "${_c##*exit=}"
+}
+
+# A Tasks section in one of #299's shapes: T1 ticked, and T2 carrying the box given.
+shape_text() {  # <shape> <x or a space>
+  case "$1" in
+    subheadings) printf '## 3. Tasks\n### Phase 1\n- [x] T1\n### Phase 2\n- [%s] T2' "$2" ;;
+    star)        printf '## 3. Tasks\n* [x] T1\n* [%s] T2' "$2" ;;
+    plus)        printf '## 3. Tasks\n+ [x] T1\n+ [%s] T2' "$2" ;;
+    dot)         printf '## 3. Tasks\n1. [x] T1\n2. [%s] T2' "$2" ;;
+    paren)       printf '## 3. Tasks\n1) [x] T1\n2) [%s] T2' "$2" ;;
+    tab)         printf '## 3. Tasks\n\t- [x] T1\n\t- [%s] T2' "$2" ;;
+    named)       printf '## Tasks\n- [x] T1\n- [%s] T2' "$2" ;;
+    renumbered)  printf '## 4. Tasks (TDD-ordered)\n- [x] T1\n- [%s] T2' "$2" ;;
+  esac
+}
+
+# 464. #299 AC1 — a finished spec with no receipt blocks in every reader, whichever list marker,
+#      indentation, sub-heading or Tasks heading its author used. Each shape counted no task, and
+#      no task read as "nothing authored": `{}` and exit 0 at turn end and in the scan, and
+#      "holds no finished, unreviewed work" from the CI check.
+#      RED-CAPABLE under "a task is a hyphen after spaces" (star, plus, dot, paren, tab), "the
+#      section closes at any heading" (subheadings) and "the section opens at `3.` only" (named,
+#      renumbered).
+# 465. #299 AC2 — the same shapes with one task unticked stay silent in every reader: the open
+#      count reads the shapes the total does.
+#      RED-CAPABLE under "an unticked task is a hyphen after spaces".
+for shape in subheadings star plus dot paren tab named renumbered; do
+  r=$(shaped_repo "shape-$shape-done" "$(shape_text "$shape" x)")
+  got=$(three_readers "$r")
+  case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+  [ "$got $said" = "2 2 1 ok" ] && report "finished tasks block in every reader: $shape" ok \
+    || report "finished tasks block in every reader: $shape" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said"
+  r=$(shaped_repo "shape-$shape-open" "$(shape_text "$shape" ' ')")
+  got=$(three_readers "$r")
+  [ "$got" = "0 0 0" ] && report "an open task stays silent in every reader: $shape" ok \
+    || report "an open task stays silent in every reader: $shape" no "branch scan ci = $got, want 0 0 0"
+done
+
+# 466. #299 AC6 — a heading named Tasks is the Tasks section, and a different heading numbered
+#      `3.` is not. With `## 3. Design` holding an unticked checkbox and `## 4. Tasks` ticked, the
+#      spec is finished; with the Design checkbox ticked and a task open, it is not.
+#      RED-CAPABLE under "the heading numbered `3.` is read beside one named Tasks".
+r=$(shaped_repo named-wins-done "$(printf '## 3. Design\n- [ ] decide the shape\n\n## 4. Tasks\n- [x] T1')")
+done_got=$(three_readers "$r")
+r=$(shaped_repo named-wins-open "$(printf '## 3. Design\n- [x] decide the shape\n\n## 4. Tasks\n- [ ] T1')")
+open_got=$(three_readers "$r")
+[ "$done_got | $open_got" = "2 2 1 | 0 0 0" ] && report "a heading named Tasks is read, not the section numbered 3" ok \
+  || report "a heading named Tasks is read, not the section numbered 3" no "finished = $done_got, want 2 2 1; open = $open_got, want 0 0 0"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
