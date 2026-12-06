@@ -64,6 +64,6 @@ None needed on what must hold: the issue's Expected is unambiguous, and the meas
 - [x] T1: cases for each shape in AC1 on the current branch, in the scan and in `check-unreviewed-work.sh`, with AC2's open-task controls and AC6's pair — red, then `gate_tasks_text`, the two counters over it and the rebuilt table — green (AC1, AC2, AC6)
 - [x] T2: cases for a fenced `#` line before the tasks and a fenced `- [ ]` example after them — red, then fences in the reader — green (AC3)
 - [x] T3: cases for the three unplaced shapes in all three readers, with AC5's drafts as controls — red, then the `unplaced-task=` state and its two arms — green (AC4, AC5)
-- [ ] T4: a digest case counting an open `*` task under a sub-heading, and a `check-templates.py` case for a deferred task in that shape — red, then both read through the library — green (AC7)
+- [x] T4: a digest case counting an open `*` task under a sub-heading, and a `check-templates.py` case for a deferred task in that shape — red, then both read through the library — green (AC7)
 - [ ] T5: the second half of case 175, a CLEAN receipt with no `reviewed_sha` on an unborn branch — green as written, red under "the unborn check accepts only `uncompared=`" (AC8)
 - [ ] T6: run each named mutation against its case and record the result under Design; every validator and `sh hooks/harness-checks.sh` green (AC9)

@@ -2358,6 +2358,18 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) 
 [ "$draft_got | $open_got | $done_got $said" = "0 0 0 | 0 0 0 | 2 2 1 ok" ] && report "an unplaced checkbox blocks only where no task is counted" ok \
   || report "an unplaced checkbox blocks only where no task is counted" no "draft = $draft_got, want 0 0 0; open with a stray box = $open_got, want 0 0 0; finished with one = $done_got says-no-receipt=$said, want 2 2 1 ok"
 
+# 470. #299 AC7 — the digest's open count comes from the reader the gates use. It kept a copy of
+#      the old rule, and told a session "0 task(s) still open" about a spec holding two open
+#      tasks written with `*` under sub-headings.
+#      RED-CAPABLE under "the digest counts hyphens under `3.` itself".
+r=$(shaped_repo digest-shape "$(printf '## 3. Tasks\n### Phase 1\n* [x] T1\n### Phase 2\n* [ ] T2\n* [ ] T3')")
+cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
+( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
+case "$(cat "$TMP/dgout")" in
+  *"2 task(s) still open"*) report "the digest counts open tasks through the gates' reader" ok ;;
+  *) report "the digest counts open tasks through the gates' reader" no "$(grep -F 'active branch' "$TMP/dgout")" ;;
+esac
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
@@ -7622,8 +7634,10 @@ fi
 # the text before its first clause break. What follows describes the work, not its timing.
 
 specs_repo() {
-  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/skills/spec" "$r/.specs"
+  r="$TMP/$1"; mkdir -p "$r/scripts" "$r/skills/spec" "$r/.specs" "$r/hooks"
   cp "$ROOT/scripts/check-templates.py" "$r/scripts/"
+  # The scan reads a spec's task lines through the gates' reader (#299).
+  cp "$ROOT/hooks/gate-lib.sh" "$r/hooks/"
   chmod +x "$r/scripts/check-templates.py"
   # A valid templates.md, so any failure below comes from the spec scan and not from the
   # check this guard already performed.
@@ -7763,6 +7777,44 @@ fi
 [ "$c1$c2" = "okok" ] && report "a spec that cannot be read fails rather than passing" ok \
   || report "a spec that cannot be read fails rather than passing" no "exit=$c1 msg=$c2"
 
+
+# 471. #299 AC7 — the scan takes a spec's task lines from the reader the gates use, so a task
+#      deferred until after the review is found in every shape the gate counts: `*` under a
+#      sub-heading, a numbered item, a tab-indented one, and under `## Tasks` with no number.
+#      Each exited 0 with the deferred task unexamined, while the gate it keeps silent counts it.
+#      The control is the first shape with a task that defers nothing.
+#      RED-CAPABLE under "the scan parses `- [ ]` under `## 3. Tasks` itself".
+shaped_deferral() {  # <fixture name> <the spec's Tasks section> — echoes the guard's exit code
+  rr=$(specs_repo "$1"); mkdir -p "$rr/.specs/9-feature"
+  printf '# Spec: x\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n%s\n' "$2" > "$rr/.specs/9-feature/spec.md"
+  run_templates "$rr"
+}
+c1=$(shaped_deferral shape-def-star "$(printf '## 3. Tasks\n### Phase 2\n* [ ] T5 — after the review, bump both manifests.')")
+case "$(cat "$TMP/terr")" in *".specs/9-feature/spec.md:9"*) c2=ok ;; *) c2=no ;; esac
+c3=$(shaped_deferral shape-def-dot "$(printf '## 3. Tasks\n1. [ ] T5 — after the review, bump both manifests.')")
+c4=$(shaped_deferral shape-def-tab "$(printf '## 3. Tasks\n\t- [ ] T5 — after the review, bump both manifests.')")
+c5=$(shaped_deferral shape-def-named "$(printf '## Tasks\n- [ ] T5 — after the review, bump both manifests.')")
+c0=$(shaped_deferral shape-def-control "$(printf '## 3. Tasks\n### Phase 2\n* [ ] T5 — test the thing, then make it pass.')")
+[ "$c0$c1$c2$c3$c4$c5" = "01ok111" ] && report "a deferred task fails the scan in every shape the gate counts" ok \
+  || report "a deferred task fails the scan in every shape the gate counts" no "control=$c0 (want 0) star=$c1 names-line-9=$c2 numbered=$c3 tab=$c4 named-heading=$c5 (want 1 each)"
+
+# 472. #299 AC7 — a scan that cannot run the reader fails. No task lines is what a compliant spec
+#      looks like, so it must not be what a reader that never ran yields: the library gone, and
+#      a library that exits before it defines anything.
+#      RED-CAPABLE under "a reader that fails yields no task lines".
+r=$(specs_repo spec-reader-gone)
+write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
+mv "$r/hooks/gate-lib.sh" "$r/hooks/gate-lib.sh.gone"
+gone=$(run_templates "$r"); gone_err=$(cat "$TMP/terr")
+r=$(specs_repo spec-reader-broken)
+write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
+printf 'exit 3\n' > "$r/hooks/gate-lib.sh"
+broken=$(run_templates "$r"); broken_err=$(cat "$TMP/terr")
+case "$gone_err$broken_err" in *Traceback*) c3=no ;; *) c3=ok ;; esac
+case "$gone_err" in *"hooks/gate-lib.sh"*) c4=ok ;; *) c4=no ;; esac
+case "$broken_err" in *"hooks/gate-lib.sh"*) c5=ok ;; *) c5=no ;; esac
+[ "$gone$broken$c3$c4$c5" = "11okokok" ] && report "the scan fails when it cannot run the gates' reader" ok \
+  || report "the scan fails when it cannot run the gates' reader" no "library-gone=$gone library-broken=$broken (want 1 each) no-traceback=$c3 names-library=$c4,$c5"
 
 # --- guards: scripts/check-skill-contracts.py --------------------------------------
 #
