@@ -7909,8 +7909,16 @@ r=$(specs_repo spec-lone-cr); mkdir -p "$r/.specs/9-feature"
 printf '# Spec: x\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [ ] T1: test the\rthing — then make it pass\n- [ ] T5 — after the review, bump both manifests.\n' > "$r/.specs/9-feature/spec.md"
 out=$(run_templates "$r"); err=$(cat "$TMP/terr")
 case "$err" in *".specs/9-feature/spec.md:9"*) c2=ok ;; *) c2=no ;; esac
-[ "$out$c2" = "1ok" ] && report "the scan numbers a spec's lines as the gates' reader does" ok \
-  || report "the scan numbers a spec's lines as the gates' reader does" no "exit=$out (want 1) names-line-9=$c2"
+# And a disagreement it cannot rule out by construction is a failure, not a line to judge: a
+# reader naming line 4, the Requirements heading, as a task. Red under "a line the reader
+# names is judged whatever it holds".
+r=$(specs_repo spec-reader-misnumbers)
+write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
+printf 'gate_tasks_text() { echo "4 open"; }\n' > "$r/hooks/gate-lib.sh"
+mis=$(run_templates "$r"); mis_err=$(cat "$TMP/terr")
+case "$mis_err" in *"names line 4 as a task"*) c3=ok ;; *) c3=no ;; esac
+[ "$out$c2$mis$c3" = "1ok1ok" ] && report "the scan numbers a spec's lines as the gates' reader does" ok \
+  || report "the scan numbers a spec's lines as the gates' reader does" no "exit=$out (want 1) names-line-9=$c2 misnumbering-reader=$mis (want 1) says-so=$c3"
 
 # --- guards: scripts/check-skill-contracts.py --------------------------------------
 #

@@ -1,5 +1,5 @@
 # Spec: a Tasks section the parser cannot see reads as a spec with nothing written
-- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: approved
+- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-06
 
 ## 1. Requirements (WHAT / WHY)
@@ -91,6 +91,17 @@ Amended 2026-12-06 after the first review (BLOCKED at `082f5fd`, 2 HIGH): AC10 t
   - "the scan parses `- [ ]` under `## 3. Tasks` itself": 471 red on every accusing fixture, and 472.
   - "a reader that fails yields no task lines": 472 red, both fixtures exit 0.
   - "the unborn check accepts only `uncompared=`": 175 red on its second half, `{}` and exit 0.
+- Mutation record, second round: measured on 2026-12-06 on a mirror of the tree at `95f895d`, against cases 11 to 13, 175 and 464 to 477. Unmutated, all pass. The nineteen mutations above were run again and each is red in the cases recorded for it, with one change: "a fence still open at the end is ignored" now leaves 468's fence shape blocking and red on its message, which names line 9, the fenced task, where line 8 is wanted. The nine below are new.
+  - "the reader's exit status is not read": 473 red, silent in every reader.
+  - "delete the `tasks-unread=*` arm in `check_spec_here`": 473 red on the branch's message; the default arm still blocks.
+  - "delete the `tasks-unread=*` arm in `gate_review_state_sentence`": 473 red on the scan's and the CI check's message.
+  - "the reader runs awk in the inherited locale": 474 red on its message, the block being `tasks-unread=` where the missing receipt is wanted. Red-capable where `awk` is BWK's, which aborts at the byte; this machine's is.
+  - "a line inside a fence is never unplaced": 475 red on both accusing fixtures, silent in every reader.
+  - "a fenced checkbox under Requirements is unplaced": 475 red on its control, which blocks.
+  - "a trailing carriage return is part of the line": 476 red on both halves.
+  - "the scan reads the spec in text mode": 477 red, the failure being the numbering guard's and not the deferred task on line 9.
+  - "a line the reader names is judged whatever it holds": 477 red on its second half, exit 0 for a reader that names a heading.
+- Measured after the fixes, at `95f895d`: the three reproductions under "After the first review" now give `7 done`, lines 8 and 9 unplaced, and `9 done`. Over the 101 specs, 100 still read identically and none holds an unplaced line, fenced lines included.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
@@ -103,4 +114,4 @@ Amended 2026-12-06 after the first review (BLOCKED at `082f5fd`, 2 HIGH): AC10 t
 - [x] T7: a case with an `awk` on `PATH` that fails for the task reader alone, and a spec holding an invalid byte under a UTF-8 locale — red, then `LC_ALL=C`, the status read, the `tasks-unread=` state and its two arms — green (AC10)
 - [x] T8: cases for a Tasks section inside a closed fence and for a spec wrapped whole in one, with a fenced checkbox under Requirements as the control — red, then fenced task-shaped lines reported as unplaced — green (AC11)
 - [x] T9: cases for a CRLF spec in the gates and for a lone carriage return in `check-templates.py` — red, then the carriage-return strip and the byte-wise read — green (AC12, AC7)
-- [ ] T10: the mutations for T7 to T9 run and recorded under Design; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
+- [x] T10: the mutations for T7 to T9 run and recorded under Design; the full suite under `sh` and `dash`, every validator and `sh hooks/harness-checks.sh` green (AC9)
