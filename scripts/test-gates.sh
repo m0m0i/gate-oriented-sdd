@@ -2318,6 +2318,46 @@ example_got=$(three_readers "$r")
 [ "$after_got | $example_got" = "2 2 1 | 2 2 1" ] && report "a fenced block holds neither headings nor tasks" ok \
   || report "a fenced block holds neither headings nor tasks" no "tasks after a fenced comment = $after_got, a fenced example = $example_got, want 2 2 1 for both"
 
+# 468. #299 AC4 — where the reader counts no task, a checkbox it could not place is not "nothing
+#      written". Three shapes, each on line 8 of the fixture: a task under a heading neither
+#      named Tasks nor numbered `3.`, a checkbox with no list marker, and a code fence that is
+#      never closed. Every reader blocks and names the line.
+#      RED-CAPABLE under "a spec with no task counted is a draft", and the message halves under
+#      "delete the `unplaced-task=*` arm" in check_current_branch and in gate_review_state_sentence.
+for shape in heading marker fence; do
+  case "$shape" in
+    heading) text=$(printf '## Plan\n- [x] T1') ;;
+    marker)  text=$(printf '## 3. Tasks\n[x] T1') ;;
+    fence)   text=$(printf '## 3. Tasks\n%ssh\n- [x] T1' "$fence") ;;
+  esac
+  r=$(shaped_repo "unplaced-$shape" "$text")
+  got=$(three_readers "$r")
+  said=''
+  for m in branch scan ci; do
+    case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 8 "*) said="$said ok" ;; *) said="$said no" ;; esac
+  done
+  [ "$got$said" = "2 2 1 ok ok ok" ] && report "a checkbox the reader cannot place blocks in every reader: $shape" ok \
+    || report "a checkbox the reader cannot place blocks in every reader: $shape" no "branch scan ci = $got, want 2 2 1; names line 8 =$said"
+done
+
+# 469. #299 AC5 — and the block is no wider than that. A draft whose only checkbox sits under
+#      `## Requirements`, with no number, stays silent in every reader, as cases 11 and 12 do. A
+#      spec with tasks counted is judged on them alone: a stray checkbox under a later heading
+#      neither blocks an open spec nor replaces the receipt question on a finished one.
+#      RED-CAPABLE under "Requirements is the heading numbered `1.` only" and "an unplaced line
+#      is reported whatever was counted".
+r=$(uw_repo draft-named-reqs 0)
+printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## Requirements\n- [ ] **AC1:** an acceptance criterion.\n\n## Tasks\n<not written yet>\n' > "$r/.specs/9-feature/spec.md"
+( cd "$r" && git add .specs && git commit -qm "spec: draft" ) >/dev/null 2>&1
+draft_got=$(three_readers "$r")
+r=$(shaped_repo stray-open "$(printf '## 3. Tasks\n- [ ] T1\n\n## 4. Follow-ups\n- [ ] later')")
+open_got=$(three_readers "$r")
+r=$(shaped_repo stray-done "$(printf '## 3. Tasks\n- [x] T1\n\n## 4. Follow-ups\n- [ ] later')")
+done_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+[ "$draft_got | $open_got | $done_got $said" = "0 0 0 | 0 0 0 | 2 2 1 ok" ] && report "an unplaced checkbox blocks only where no task is counted" ok \
+  || report "an unplaced checkbox blocks only where no task is counted" no "draft = $draft_got, want 0 0 0; open with a stray box = $open_got, want 0 0 0; finished with one = $done_got says-no-receipt=$said, want 2 2 1 ok"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the

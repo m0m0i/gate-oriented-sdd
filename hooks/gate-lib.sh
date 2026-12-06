@@ -826,8 +826,9 @@ gate_replay() {  # <run dir> <the child's status>
   _gate_block_exit
 }
 
-# What is a task: the one reader of a spec's Tasks section. Prints one line per task, in file
-# order: `<line number> open` for an unticked one, `<line number> done` for a ticked one.
+# What is a task: the one reader of a spec's Tasks section. Prints one line per finding, in file
+# order: `<line number> open` for an unticked task, `<line number> done` for a ticked one, and
+# `<line number> unplaced` for a checkbox it could not place.
 #
 # The section opens at a heading named Tasks, at any level, with or without a number in front. A
 # spec with no such heading falls back to the heading that starts `3.`. It closes at the next
@@ -837,6 +838,13 @@ gate_replay() {  # <run dir> <the child's status>
 #
 # The scoping is load-bearing. Acceptance criteria are checkboxes too and stay unticked on a
 # shipped spec, so a reader that counted them would block every finished spec forever (case 3).
+# They sit under a heading named Requirements or Acceptance criteria, else under the heading that
+# starts `1.`, and nothing there is a task or unplaced.
+#
+# Unplaced is what keeps a count of zero from meaning two things: a task-shaped line outside both
+# sections, a checkbox with no list marker or no space after it outside Requirements, or a fence
+# still open at the end of the text. gate_spec_review_state reads it where it counted no task
+# (cases 468 and 469).
 #
 # Text in, not a path: the same reading serves a file in the working tree and a blob on a branch
 # nobody is standing on (#26). No interval expression and no POSIX character class, so BWK awk
@@ -864,25 +872,37 @@ gate_tasks_text() {
       if (match(t, /^(```+|~~~+)/)) { FENCE = substr(t, 1, RLENGTH); return 1 }
       return 0
     }
-    BEGIN { NAMED = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)" }
+    BEGIN {
+      TASKS = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)"
+      REQS = "^([0-9]+[.)][ \t]*)?(requirements|acceptance criteria)([^a-z0-9]|$)"
+    }
     { L[NR] = $0 }
     END {
       for (i = 1; i <= NR; i++) {
-        if (fenced(L[i])) { code[i] = 1; continue }
+        was = FENCE
+        if (fenced(L[i])) { code[i] = 1; if (was == "") opened = i; continue }
         h = heading(L[i]); if (!h) continue
         lvl[i] = h; txt[i] = H
-        if (H ~ NAMED) named = 1
+        if (H ~ TASKS) named_tasks = 1
+        if (H ~ REQS) named_reqs = 1
       }
+      # tl and rl: the level of the Tasks and of the Requirements heading the line is under.
       for (i = 1; i <= NR; i++) {
         if (i in code) continue
         if (i in lvl) {
           if (tl && lvl[i] <= tl) tl = 0
-          if (!tl && (named ? (txt[i] ~ NAMED) : (txt[i] ~ /^3\./))) tl = lvl[i]
+          if (rl && lvl[i] <= rl) rl = 0
+          if (!tl && (named_tasks ? (txt[i] ~ TASKS) : (txt[i] ~ /^3\./))) tl = lvl[i]
+          else if (!rl && (named_reqs ? (txt[i] ~ REQS) : (txt[i] ~ /^1\./))) rl = lvl[i]
           continue
         }
-        if (tl && match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/))
-          print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
+        if (match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/)) {
+          if (tl) print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
+          else if (!rl) print i, "unplaced"
+        } else if ((tl || !rl) && L[i] ~ /^[ \t>]*(([-*+]|[0-9]+[.)])[ \t]*)?\[[ xX]?\]([^(]|$)/)
+          print i, "unplaced"
       }
+      if (FENCE != "") print opened, "unplaced"
     }'
 }
 
@@ -1173,6 +1193,7 @@ _gate_read() {  # <ref, empty for the working tree> <path>
 #   unresolved-sha=<v>  finished and CLEAN, and <v> is absent or not a commit here
 #   stale=<sha> <files> finished and CLEAN, but reviewable source moved since <sha>
 #   uncompared=<sha> <why>  finished and CLEAN, and git could not compare <sha> with the tip
+#   unplaced-task=<n>   no task counted, and line <n> holds a checkbox the reader could not place
 gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working tree>]
   _dir=$1; _tip=$2; _ref=${3:-}
 
@@ -1180,8 +1201,16 @@ gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working 
   [ "$_rc" -eq 1 ] && return 0
   [ "$_rc" -eq 2 ] && { printf 'unreadable'; return 0; }
 
-  [ "$(gate_total_tasks_text "$_spec")" -eq 0 ] 2>/dev/null && return 0
-  [ "$(gate_open_tasks_text "$_spec")" -gt 0 ] 2>/dev/null && return 0
+  # One reading, four answers. Open work and nothing written are not the moment to demand a
+  # review; a checkbox the reader could not place, where it counted no task, is not "nothing
+  # written", and with tasks counted it changes no answer. Cases 468 and 469 (#299).
+  _tasks=$(gate_tasks_text "$_spec")
+  case "$_tasks" in
+    *' open'*)     return 0 ;;
+    *' done'*)     ;;
+    *' unplaced'*) printf 'unplaced-task=%s' "${_tasks%%' unplaced'*}"; return 0 ;;
+    *)             return 0 ;;
+  esac
 
   _receipt=$(_gate_read "$_ref" "$_dir/.review-receipt"); _rc=$?
   [ "$_rc" -eq 1 ] && { printf 'no-receipt'; return 0; }
@@ -1403,6 +1432,7 @@ gate_review_state_sentence() {  # <state from gate_spec_review_state>
     unresolved-sha=*)   printf "its receipt records reviewed_sha '%s', which cannot be resolved here" "${1#unresolved-sha=}" ;;
     stale=*)            _r=${1#stale=}; printf 'source changed since the review at %s: %s' "${_r%% *}" "${_r#* }" ;;
     uncompared=*)       _r=${1#uncompared=}; printf "git could not compare its source with the review at %s, so whether reviewable source changed since is unknown. Git said: %s. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause, and correcting that line clears this" "${_r%% *}" "${_r#* }" ;;
+    unplaced-task=*)    printf "its spec holds no task the gate can read, but line %s looks like one, or opens a code fence that is never closed. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements; moving or rewriting that line clears this" "${1#unplaced-task=}" ;;
     *)                  printf 'it holds finished work with no usable review' ;;
   esac
 }

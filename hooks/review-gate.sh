@@ -519,6 +519,10 @@ check_spec_here() {  # <spec dir>
       # line git refused, not a new review. Case 462 (#232).
       rest=${state#uncompared=}
       add_block "Review gate: git could not compare the code here with the recorded review (${rest%% *}), so the gate cannot tell whether reviewable source changed since. Git said: ${rest#* }. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause. Correct that line and re-run rather than treating a comparison that never happened as a pass; $receipt stands as it is if no source changed since.$note" ;;
+    unplaced-task=*)
+      # No task counted is "nothing written" only where the spec shows no checkbox the reader
+      # could not place. Case 468 (#299).
+      add_block "Review gate: $spec holds no task the gate can read, but line ${state#unplaced-task=} looks like one, or opens a code fence that is never closed, so the gate cannot tell whether this spec holds finished work. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements. Move or rewrite that line and re-run rather than treating a task the gate could not read as a spec with nothing written.$note" ;;
     *)
       # A state with no arm above is an answer this reader could not use, and it blocks, as
       # gate_review_state_sentence's default arm does for the scan and CI. Case 461 (#176).
