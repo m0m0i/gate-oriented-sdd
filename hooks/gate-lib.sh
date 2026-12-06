@@ -826,33 +826,126 @@ gate_replay() {  # <run dir> <the child's status>
   _gate_block_exit
 }
 
-# Emit a spec's Tasks section ONLY — section 3, up to the next heading.
+# What is a task: the one reader of a spec's Tasks section. Prints one line per finding, in file
+# order: `<line number> open` for an unticked task, `<line number> done` for a ticked one, and
+# `<line number> unplaced` for a checkbox it could not place.
 #
-# The scoping is the load-bearing part. Acceptance criteria are checkboxes too, and on a
-# shipped spec they are commonly left unticked; counting those as open work would make the
-# gate fire forever on every finished spec, which is how a gate earns being switched off.
-# Both counters below scope through here so they can never disagree about what a task is.
+# The section opens at a heading named Tasks, at any level, with or without a number in front. A
+# spec with no such heading falls back to the heading that starts `3.`. It closes at the next
+# heading of the same or a higher level, so sub-headings stay inside. A task is a list item (`-`,
+# `*`, `+`, `N.` or `N)`) after any spaces or tabs, carrying `[ ]`, `[x]` or `[X]`. Nothing
+# inside a fenced code block is a heading or a task (case 467).
 #
-# Text in rather than a path, because since #26 the same reading has to serve two sources: a
-# file in the working tree, and a blob on a branch nobody is standing on. The file wrappers
-# below keep every existing caller unchanged.
-_gate_tasks_section_text() {
-  printf '%s\n' "$1" | awk '/^#+ *3\./ {f=1; next} /^#+ /{f=0} f'
+# The scoping is load-bearing. Acceptance criteria are checkboxes too and stay unticked on a
+# shipped spec, so a reader that counted them would block every finished spec forever (case 3).
+# They sit under a heading named Requirements or Acceptance criteria, else under the heading that
+# starts `1.`, and nothing there is a task or unplaced, unless that heading is itself inside a
+# Tasks section, where a checkbox is unplaced.
+#
+# Unplaced is what keeps a count of zero from meaning two things: a task-shaped line outside both
+# sections or inside a fence that is not under Requirements alone, a checkbox with no list marker
+# or no space after it outside Requirements, or a fence still open at the end of the text.
+# gate_spec_review_state reads it where it counted no task (cases 468, 469 and 475).
+#
+# Text in, not a path: the same reading serves a file in the working tree and a blob on a branch
+# nobody is standing on (#26). No interval expression and no POSIX character class, which mawk
+# lacks. Cases 464 to 466 (#299).
+#
+# Its exit status is awk's, and a caller that decides anything on the output reads it: a reader
+# that died printed nothing, and nothing is what a spec with no task prints. LC_ALL=C because the
+# spec's bytes are its author's, and BWK awk in a UTF-8 locale aborts at the first invalid one.
+# Cases 473 and 474.
+gate_tasks_text() {
+  printf '%s\n' "$1" | LC_ALL=C awk '
+    # The level of a heading line, its lower-cased text left in H; 0 for any other line.
+    function heading(line,   t, h) {
+      if (line !~ /^ ? ? ?#/) return 0
+      t = line; sub(/^ +/, "", t)
+      match(t, /^#+/); h = RLENGTH; t = substr(t, h + 1)
+      if (h > 6 || !(t == "" || t ~ /^[ \t]/ || t ~ /^3\./)) return 0
+      sub(/^[ \t]+/, "", t); sub(/[ \t#]+$/, "", t)
+      H = tolower(t)
+      return h
+    }
+    # 1 for a line that opens, closes or sits inside a fenced code block. A fence closes at a
+    # run of its own character at least as long as the one that opened it. A backtick run with
+    # another backtick later on its line is an inline span and opens nothing (case 479).
+    function fenced(line,   t) {
+      t = line; sub(/^[ \t]+/, "", t)
+      if (FENCE != "") {
+        if (substr(t, 1, length(FENCE)) == FENCE && t ~ /^[`~]+[ \t]*$/) FENCE = ""
+        return 1
+      }
+      if (match(t, /^(```+|~~~+)/)) {
+        if (substr(t, 1, 1) == "`" && index(substr(t, RLENGTH + 1), "`")) return 0
+        FENCE = substr(t, 1, RLENGTH); return 1
+      }
+      return 0
+    }
+    BEGIN {
+      TASKS = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)"
+      REQS = "^([0-9]+[.)][ \t]*)?(requirements|acceptance criteria)([^a-z0-9]|$)"
+    }
+    # One trailing carriage return is the line ending, not the line: with it, no CRLF fence line
+    # ever closes a fence (case 476).
+    { sub(/\r$/, ""); L[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        was = FENCE
+        if (fenced(L[i])) { if (was == "") { opened = i; fences++ }; code[i] = fences; continue }
+        h = heading(L[i]); if (!h) continue
+        lvl[i] = h; txt[i] = H
+        if (H ~ TASKS) named_tasks = 1
+        if (H ~ REQS) named_reqs = 1
+      }
+      # tl and rl: the level of the Tasks and of the Requirements heading the line is under.
+      # Under both, the inner heading decides. Tasks inside Requirements holds tasks. Requirements
+      # inside Tasks holds neither tasks nor exempt lines: a criterion there must not count as
+      # open work, and a task there must not vanish (case 480).
+      for (i = 1; i <= NR; i++) {
+        if (i in code) {
+          # Never a task. The line opening a fence that never closes is unplaced, and so is a
+          # task-shaped line unless its fence sits under Requirements alone (cases 468 and 475).
+          # That exemption is for an example quoted there: it ends, for the rest of the fence, at
+          # the first fenced line shaped like a heading, past which the fence may be holding the
+          # document (case 478).
+          if (code[i] != fence) { fence = code[i]; past = 0 }
+          if (FENCE != "" && i == opened) print i, "unplaced"
+          else if (L[i] ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/) { if (tl || !rl || past) print i, "unplaced" }
+          else if (heading(L[i])) past = 1
+          continue
+        }
+        if (i in lvl) {
+          if (tl && lvl[i] <= tl) tl = 0
+          if (rl && lvl[i] <= rl) rl = 0
+          if (!tl && (named_tasks ? (txt[i] ~ TASKS) : (txt[i] ~ /^3\./))) tl = lvl[i]
+          # The `1.` fallback names a section of the document, never a numbered phase inside
+          # Tasks, whose lines are tasks (case 481).
+          else if (!rl && (named_reqs ? (txt[i] ~ REQS) : (!tl && txt[i] ~ /^1\./))) rl = lvl[i]
+          continue
+        }
+        if (match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/)) {
+          if (tl && !(rl > tl)) print i, (substr(L[i], RLENGTH - 1, 1) == " " ? "open" : "done")
+          else if (tl || !rl) print i, "unplaced"
+        } else if ((tl || !rl) && L[i] ~ /^[ \t>]*(([-*+]|[0-9]+[.)])[ \t]*)?\[[ xX]?\]([^(]|$)/)
+          print i, "unplaced"
+      }
+    }'
 }
 
-# Count UNTICKED checkboxes: how much work is left.
+# Count UNTICKED tasks: how much work is left.
 gate_open_tasks_text() {
-  _gate_tasks_section_text "$1" | grep -c '^ *- \[ \]'
+  gate_tasks_text "$1" | grep -c ' open$'
 }
 
-# Count ALL checkboxes in a spec's Tasks section, ticked or not.
+# Count ALL tasks, ticked or not.
 #
-# gate_open_tasks returning 0 is ambiguous, and the two meanings are opposites: "every task
-# is done" and "no task was ever written". Reading the second as the first blocks a spec that
-# is still being drafted, which is the state `spec` step 3 tells the author to create. A
-# caller needs both counts to tell them apart.
+# An open count of 0 is ambiguous, and the two meanings are opposites: "every task is done" and
+# "no task was ever written". Reading the second as the first blocks a spec that is still being
+# drafted, which is the state `spec` step 3 tells the author to create. A caller needs both
+# counts to tell them apart (#8).
 gate_total_tasks_text() {
-  _gate_tasks_section_text "$1" | grep -c '^ *- \[[ xX]\]'
+  gate_tasks_text "$1" | grep -c -e ' open$' -e ' done$'
 }
 
 # The file forms, kept because a project's own scripts may source this library and ask about a
@@ -1127,6 +1220,8 @@ _gate_read() {  # <ref, empty for the working tree> <path>
 #   unresolved-sha=<v>  finished and CLEAN, and <v> is absent or not a commit here
 #   stale=<sha> <files> finished and CLEAN, but reviewable source moved since <sha>
 #   uncompared=<sha> <why>  finished and CLEAN, and git could not compare <sha> with the tip
+#   unplaced-task=<n>   no task counted, and line <n> holds a checkbox the reader could not place
+#   tasks-unread=<rc>   the task reader exited <rc>, so what the spec holds is unknown
 gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working tree>]
   _dir=$1; _tip=$2; _ref=${3:-}
 
@@ -1134,8 +1229,18 @@ gate_spec_review_state() {  # <spec dir> <tip sha> [<ref, empty for the working 
   [ "$_rc" -eq 1 ] && return 0
   [ "$_rc" -eq 2 ] && { printf 'unreadable'; return 0; }
 
-  [ "$(gate_total_tasks_text "$_spec")" -eq 0 ] 2>/dev/null && return 0
-  [ "$(gate_open_tasks_text "$_spec")" -gt 0 ] 2>/dev/null && return 0
+  # One reading, four answers. Open work and nothing written are not the moment to demand a
+  # review; a checkbox the reader could not place, where it counted no task, is not "nothing
+  # written", and with tasks counted it changes no answer. Cases 468 and 469 (#299).
+  _tasks=$(gate_tasks_text "$_spec"); _rc=$?
+  # Exit status, never emptiness: the arms below read no output as nothing written. Case 473.
+  [ "$_rc" -eq 0 ] || { printf 'tasks-unread=%s' "$_rc"; return 0; }
+  case "$_tasks" in
+    *' open'*)     return 0 ;;
+    *' done'*)     ;;
+    *' unplaced'*) printf 'unplaced-task=%s' "${_tasks%% unplaced*}"; return 0 ;;
+    *)             return 0 ;;
+  esac
 
   _receipt=$(_gate_read "$_ref" "$_dir/.review-receipt"); _rc=$?
   [ "$_rc" -eq 1 ] && { printf 'no-receipt'; return 0; }
@@ -1357,6 +1462,8 @@ gate_review_state_sentence() {  # <state from gate_spec_review_state>
     unresolved-sha=*)   printf "its receipt records reviewed_sha '%s', which cannot be resolved here" "${1#unresolved-sha=}" ;;
     stale=*)            _r=${1#stale=}; printf 'source changed since the review at %s: %s' "${_r%% *}" "${_r#* }" ;;
     uncompared=*)       _r=${1#uncompared=}; printf "git could not compare its source with the review at %s, so whether reviewable source changed since is unknown. Git said: %s. A '- Source globs:' value in .steering/tech.md that git rejects is the usual cause, and correcting that line clears this" "${_r%% *}" "${_r#* }" ;;
+    unplaced-task=*)    printf "its spec holds no task the gate can read, but line %s looks like one that sits outside the Tasks section, inside a code fence, under a Requirements heading that is itself inside a Tasks section, or without a list marker, or opens a code fence that is never closed. A task is a list item with a checkbox ('- [ ]' or '- [x]') under a heading named Tasks, and acceptance criteria belong under a heading named Requirements; moving or rewriting that line clears this" "${1#unplaced-task=}" ;;
+    tasks-unread=*)     printf "the gate could not read its spec's tasks: the reader, an awk program, exited %s, so whether it holds finished work is unknown. An awk that cannot run on this machine is the usual cause" "${1#tasks-unread=}" ;;
     *)                  printf 'it holds finished work with no usable review' ;;
   esac
 }

@@ -30,6 +30,7 @@ cannot be edited rots — a worse failure than the one this prevents.
 
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -82,7 +83,9 @@ TASKS_HEADING = re.compile(r"^## 3\. Tasks")
 #: required an id and a colon, so `- [ ] **T1:** ...`, `- [ ] T1 — ...` and `- [ ] 1. ...`
 #: parsed as nothing at all and were skipped in silence. `X` is accepted alongside `x` so that
 #: this and TASK_PREFIX below agree on what a task line is; while they disagreed, a `- [X]`
-#: task contributed nothing to EITHER subject and the live-spec half has no floor to notice. Bolding an id or using an em dash is
+#: task contributed nothing to EITHER subject and the live-spec half has no floor to notice.
+#: This is the TEMPLATES' walker only: a live spec's task lines come from the gates' reader
+#: (`gate_task_lines`, #299). Bolding an id or using an em dash is
 #: ordinary drift in the file this guard watches, and each of those three forms let a split
 #: red step through with the guard exiting 0.
 TASK_LINE = re.compile(r"^- \[[ xX]\]\s")
@@ -227,8 +230,10 @@ DEFERRAL = re.compile(
 #: guard exited 0. TASK_LINE above records the same three forms as ordinary drift that had
 #: already defeated the red/green half once. For an ACCUSING pattern, never matching is the
 #: fail-open, which is why this is written to over-consume rather than under-consume.
+#: The marker is any the gates' reader counts (`-`, `*`, `+`, `N.`, `N)`), because the lines
+#: this strips are the ones that reader returned. Case 471 (#299).
 TASK_PREFIX = re.compile(
-    r"^- \[[ xX]\]\s*(?:\*\*)?\s*(?:\*{0,2}T?\d+\*{0,2}\s*(?:[:.)]|[\u2014\u2013-])\s*)?(?:\*\*)?\s*"
+    r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\]\s*(?:\*\*)?\s*(?:\*{0,2}T?\d+\*{0,2}\s*(?:[:.)]|[\u2014\u2013-])\s*)?(?:\*\*)?\s*"
 )
 
 #: Em dash, en dash, semicolon, or a sentence end. Each closes a clause.
@@ -259,8 +264,58 @@ def deferral_in(line: str) -> str | None:
 
 
 spec_root = ROOT / SPECS
+#: The gates' reader. What a task line is has one definition, `gate_tasks_text`; a second one
+#: here is the copy #299 found disagreeing with it.
+GATE_LIB = "hooks/gate-lib.sh"
+
+
+#: What the reader calls a task, on a stripped line. A line it names that is not one means the
+#: two numbered the file differently.
+TASK_SHAPE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\]")
+
+
+def gate_task_lines(raw: bytes) -> list[tuple[int, str]]:
+    """The lines of `raw` the gates count as tasks, as their own reader reports them.
+
+    Raises RuntimeError when the reader cannot be run, prints a line this cannot read, or
+    names a line that is not a task. No task lines is what a compliant spec looks like, so a
+    reader that never ran must not yield it. Cases 472 and 477 (#299).
+    """
+    try:
+        # The bytes this scan read, on stdin: a second read of the file could differ from them,
+        # and a failed one would be an empty spec with nothing to report.
+        run = subprocess.run(
+            ["sh", "-c", '. "$1" && gate_tasks_text "$(cat)"', "sh", str(ROOT / GATE_LIB)],
+            input=raw,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"sh could not be started: {exc}") from exc
+    if run.returncode != 0:
+        why = run.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["it gave no reason"]
+        raise RuntimeError(f"{GATE_LIB} did not run as the task reader (exit {run.returncode}): {why[0]}")
+    # Bytes split on newlines alone, as awk splits them. Text mode turns a lone carriage return
+    # into a line break, and splitlines() also breaks on form feeds and the Unicode separators;
+    # either numbers the lines differently from the reader.
+    source = raw.split(b"\n")
+    found = []
+    for row in run.stdout.decode("ascii", "replace").splitlines():
+        number, _, kind = row.partition(" ")
+        if not number.isdigit() or kind not in ("open", "done", "unplaced") or not 1 <= int(number) <= len(source):
+            raise RuntimeError(f"{GATE_LIB} printed a line this guard cannot read: {row!r}")
+        if kind == "unplaced":
+            continue
+        line = source[int(number) - 1].decode("utf-8", "replace").strip()
+        if not TASK_SHAPE.match(line):
+            raise RuntimeError(f"{GATE_LIB} names line {number} as a task, and this guard reads that line as {line!r}")
+        found.append((int(number), line))
+    return found
+
+
 deferred: list[tuple[str, int, str]] = []
 unreadable: list[tuple[str, str]] = []
+unrun: list[tuple[str, str]] = []
 scanned = 0
 
 if spec_root.is_dir():
@@ -291,19 +346,23 @@ if spec_root.is_dir():
             continue
         spec = slug / "spec.md"
         try:
-            spec_text = spec.read_text()
+            spec_raw = spec.read_bytes()
         except OSError as exc:
             # Existence is not readability, and the two are indistinguishable downstream: a
             # spec never opened contributes no task lines, and no task lines is what a
             # compliant spec looks like. Fail closed. See #16, and case 53.
             unreadable.append((str(spec.relative_to(ROOT)), str(exc)))
             continue
+        try:
+            task_lines = gate_task_lines(spec_raw)
+        except RuntimeError as exc:
+            unrun.append((str(spec.relative_to(ROOT)), str(exc)))
+            continue
         scanned += 1
-        for lines in tasks_by_section(spec_text).values():
-            for n, line in lines:
-                clause = deferral_in(line)
-                if clause:
-                    deferred.append((str(spec.relative_to(ROOT)), n, clause))
+        for n, line in task_lines:
+            clause = deferral_in(line)
+            if clause:
+                deferred.append((str(spec.relative_to(ROOT)), n, clause))
 
 if unreadable:
     print("check-templates FAILED — a spec path exists but cannot be read", file=sys.stderr)
@@ -311,6 +370,15 @@ if unreadable:
         print(f"  {name}: {why}", file=sys.stderr)
     print("", file=sys.stderr)
     print("  A path this guard could not open is not a path with nothing wrong under it.", file=sys.stderr)
+    sys.exit(1)
+
+if unrun:
+    print("check-templates FAILED — the gates' task reader could not be run on a live spec", file=sys.stderr)
+    for name, why in unrun:
+        print(f"  {name}: {why}", file=sys.stderr)
+    print("", file=sys.stderr)
+    print(f"  A spec's task lines are read through {GATE_LIB}, the reader the gates use, and", file=sys.stderr)
+    print("  a reader that did not run is not a spec with no task sequenced after the review.", file=sys.stderr)
     sys.exit(1)
 
 if deferred:

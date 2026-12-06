@@ -93,7 +93,8 @@ while IFS= read -r dir; do
   spec="$dir/spec.md"
   [ -n "$dir" ] && [ -f "$spec" ] || continue
   status=$(sed -n 's/.*Status: *\([A-Za-z]*\).*/\1/p' "$spec" | head -1)
-  open=$(awk '/^#+ *3\./{f=1;next} /^#+ /{f=0} f' "$spec" | grep -c '^ *- \[ \]')
+  # The gates' reader, so this number counts what the gates count. Case 470 (#299).
+  open=$(gate_open_tasks "$spec")
   echo "- The active branch $branch has spec $spec (Status: $status, $open task(s) still open)."
   named=1
 done <<EOF
