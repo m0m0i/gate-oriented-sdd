@@ -919,7 +919,9 @@ gate_tasks_text() {
           if (tl && lvl[i] <= tl) tl = 0
           if (rl && lvl[i] <= rl) rl = 0
           if (!tl && (named_tasks ? (txt[i] ~ TASKS) : (txt[i] ~ /^3\./))) tl = lvl[i]
-          else if (!rl && (named_reqs ? (txt[i] ~ REQS) : (txt[i] ~ /^1\./))) rl = lvl[i]
+          # The `1.` fallback names a section of the document, never a numbered phase inside
+          # Tasks, whose lines are tasks (case 481).
+          else if (!rl && (named_reqs ? (txt[i] ~ REQS) : (!tl && txt[i] ~ /^1\./))) rl = lvl[i]
           continue
         }
         if (match(L[i], /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]/)) {

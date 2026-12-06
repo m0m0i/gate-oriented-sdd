@@ -2512,6 +2512,22 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) ctl_said=ok ;;
 [ "$title_got $title_said | $inner_got $inner_said | $held_got | $ctl_got $ctl_said" = "2 2 1 ok | 2 2 1 ok | 2 2 1 | 2 2 1 ok" ] && report "a criterion under Requirements inside Tasks is not a task" ok \
   || report "a criterion under Requirements inside Tasks is not a task" no "a title named Tasks = $title_got says-no-receipt=$title_said; criteria inside Tasks = $inner_got says-no-receipt=$inner_said; tasks under a Requirements sub-heading = $held_got; Tasks inside Requirements = $ctl_got says-no-receipt=$ctl_said (want 2 2 1 for each, and the receipt message where asked)"
 
+# 481. #299 AC2 — a sub-heading numbered `1.` inside the Tasks section holds tasks. In a spec
+#      with no heading named Requirements, the `1.` fallback read `### 1. Backend` as the
+#      Requirements heading, and case 480's rule then made its tasks unplaced: a spec with an
+#      open task blocked. The fallback is for a heading outside any Tasks section.
+#      RED-CAPABLE under "the `1.` fallback applies inside a Tasks section".
+phase_spec() {  # <the box of T2: x or a space>
+  printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Background\n- [ ] **AC1:** a criterion, left unticked.\n\n## 3. Tasks\n### 1. Backend\n- [x] T1\n- [%s] T2' "$1"
+}
+r=$(whole_spec_repo numbered-phase-open "$(phase_spec ' ')")
+open_got=$(three_readers "$r")
+r=$(whole_spec_repo numbered-phase-done "$(phase_spec x)")
+done_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+[ "$open_got | $done_got $said" = "0 0 0 | 2 2 1 ok" ] && report "a sub-heading numbered 1 inside Tasks holds tasks" ok \
+  || report "a sub-heading numbered 1 inside Tasks holds tasks" no "open = $open_got, want 0 0 0; finished = $done_got says-no-receipt=$said, want 2 2 1 ok"
+
 # --- quality-gate.sh -------------------------------------------------------------
 #
 # It reads its commands from the `- Validators:` line rather than carrying them, so the
