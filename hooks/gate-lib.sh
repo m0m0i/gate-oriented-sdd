@@ -881,7 +881,9 @@ gate_tasks_text() {
       TASKS = "^([0-9]+[.)][ \t]*)?tasks([^a-z0-9]|$)"
       REQS = "^([0-9]+[.)][ \t]*)?(requirements|acceptance criteria)([^a-z0-9]|$)"
     }
-    { L[NR] = $0 }
+    # One trailing carriage return is the line ending, not the line: with it, no CRLF fence line
+    # ever closes a fence (case 476).
+    { sub(/\r$/, ""); L[NR] = $0 }
     END {
       for (i = 1; i <= NR; i++) {
         was = FENCE

@@ -2335,7 +2335,7 @@ example_got=$(three_readers "$r")
 #      named Tasks nor numbered `3.`, a checkbox with no list marker, and a code fence that is
 #      never closed. Every reader blocks and names the line.
 #      RED-CAPABLE under "a spec with no task counted is a draft", and the message halves under
-#      "delete the `unplaced-task=*` arm" in check_current_branch and in gate_review_state_sentence.
+#      "delete the `unplaced-task=*` arm" in check_spec_here and in gate_review_state_sentence.
 for shape in heading marker fence; do
   case "$shape" in
     heading) text=$(printf '## Plan\n- [x] T1') ;;
@@ -2436,6 +2436,23 @@ printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## 1. Requirements
 draft_got=$(three_readers "$r")
 [ "$tasks_got$said | $whole_got $whole_said | $draft_got" = "2 2 1 ok ok ok | 2 2 1 ok | 0 0 0" ] && report "tasks inside a closed fence block where none is counted" ok \
   || report "tasks inside a closed fence block where none is counted" no "fenced Tasks = $tasks_got, names line 9 =$said; a spec fenced whole = $whole_got names-line-6=$whole_said (want 2 2 1 for both); a fenced checkbox under Requirements = $draft_got, want 0 0 0"
+
+# 476. #299 AC12 — a spec with CRLF line endings reads as the same spec with LF. A fence line
+#      ending in a carriage return never matched as a closing fence, so every fenced block read
+#      as a fence left open: a finished spec blocked with the wrong message, and a draft blocked.
+#      RED-CAPABLE under "a trailing carriage return is part of the line".
+crlf_spec() {  # <repo> <the Tasks section's body> — a spec with a fenced block under Design, in CRLF
+  printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 2. Design\n%ssh\nls\n%s\n\n## 3. Tasks\n%s\n' "$fence" "$fence" "$2" \
+    | awk '{ printf "%s\r\n", $0 }' > "$1/.specs/9-feature/spec.md"
+  ( cd "$1" && git add .specs && git commit -qm "spec: crlf" ) >/dev/null 2>&1
+}
+r=$(uw_repo crlf-done 0); crlf_spec "$r" '- [x] T1'
+done_got=$(three_readers "$r")
+case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
+r=$(uw_repo crlf-draft 0); crlf_spec "$r" '<not written yet>'
+draft_got=$(three_readers "$r")
+[ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "a CRLF spec reads as the same spec with LF endings" ok \
+  || report "a CRLF spec reads as the same spec with LF endings" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
 
 # --- quality-gate.sh -------------------------------------------------------------
 #
@@ -7882,6 +7899,18 @@ case "$gone_err" in *"hooks/gate-lib.sh"*) c4=ok ;; *) c4=no ;; esac
 case "$broken_err" in *"hooks/gate-lib.sh"*) c5=ok ;; *) c5=no ;; esac
 [ "$gone$broken$c3$c4$c5" = "11okokok" ] && report "the scan fails when it cannot run the gates' reader" ok \
   || report "the scan fails when it cannot run the gates' reader" no "library-gone=$gone library-broken=$broken (want 1 each) no-traceback=$c3 names-library=$c4,$c5"
+
+# 477. #299 AC7 — the scan numbers lines as the reader does. Text mode turns a lone carriage
+#      return into a line break, so every line after one was numbered one too high, the scan
+#      examined the line before each task the reader named, and the deferred task on line 9
+#      went unread while the scan reported success.
+#      RED-CAPABLE under "the scan reads the spec in text mode".
+r=$(specs_repo spec-lone-cr); mkdir -p "$r/.specs/9-feature"
+printf '# Spec: x\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [ ] T1: test the\rthing — then make it pass\n- [ ] T5 — after the review, bump both manifests.\n' > "$r/.specs/9-feature/spec.md"
+out=$(run_templates "$r"); err=$(cat "$TMP/terr")
+case "$err" in *".specs/9-feature/spec.md:9"*) c2=ok ;; *) c2=no ;; esac
+[ "$out$c2" = "1ok" ] && report "the scan numbers a spec's lines as the gates' reader does" ok \
+  || report "the scan numbers a spec's lines as the gates' reader does" no "exit=$out (want 1) names-line-9=$c2"
 
 # --- guards: scripts/check-skill-contracts.py --------------------------------------
 #

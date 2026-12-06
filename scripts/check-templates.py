@@ -269,12 +269,17 @@ spec_root = ROOT / SPECS
 GATE_LIB = "hooks/gate-lib.sh"
 
 
-def gate_task_lines(spec: pathlib.Path, text: str) -> list[tuple[int, str]]:
-    """The lines of `text` the gates count as tasks, as their own reader reports them.
+#: What the reader calls a task, on a stripped line. A line it names that is not one means the
+#: two numbered the file differently.
+TASK_SHAPE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\]")
 
-    Raises RuntimeError when the reader cannot be run or prints a line this cannot read. No
-    task lines is what a compliant spec looks like, so a reader that never ran must not yield
-    it. Case 472 (#299).
+
+def gate_task_lines(spec: pathlib.Path, raw: bytes) -> list[tuple[int, str]]:
+    """The lines of `raw` the gates count as tasks, as their own reader reports them.
+
+    Raises RuntimeError when the reader cannot be run, prints a line this cannot read, or
+    names a line that is not a task. No task lines is what a compliant spec looks like, so a
+    reader that never ran must not yield it. Cases 472 and 477 (#299).
     """
     try:
         run = subprocess.run(
@@ -288,16 +293,21 @@ def gate_task_lines(spec: pathlib.Path, text: str) -> list[tuple[int, str]]:
     if run.returncode != 0:
         why = run.stderr.strip().splitlines()[-1:] or ["it gave no reason"]
         raise RuntimeError(f"{GATE_LIB} did not run as the task reader (exit {run.returncode}): {why[0]}")
-    # Split on newlines alone, as awk does: splitlines() also breaks on form feeds and the
-    # Unicode separators, and would number the lines differently from the reader.
-    source = text.split("\n")
+    # Bytes split on newlines alone, as awk splits them. Text mode turns a lone carriage return
+    # into a line break, and splitlines() also breaks on form feeds and the Unicode separators;
+    # either numbers the lines differently from the reader.
+    source = raw.split(b"\n")
     found = []
     for row in run.stdout.splitlines():
         number, _, kind = row.partition(" ")
         if not number.isdigit() or kind not in ("open", "done", "unplaced") or not 1 <= int(number) <= len(source):
             raise RuntimeError(f"{GATE_LIB} printed a line this guard cannot read: {row!r}")
-        if kind != "unplaced":
-            found.append((int(number), source[int(number) - 1].strip()))
+        if kind == "unplaced":
+            continue
+        line = source[int(number) - 1].decode("utf-8", "replace").strip()
+        if not TASK_SHAPE.match(line):
+            raise RuntimeError(f"{GATE_LIB} names line {number} as a task, and this guard reads that line as {line!r}")
+        found.append((int(number), line))
     return found
 
 
@@ -334,7 +344,7 @@ if spec_root.is_dir():
             continue
         spec = slug / "spec.md"
         try:
-            spec_text = spec.read_text()
+            spec_raw = spec.read_bytes()
         except OSError as exc:
             # Existence is not readability, and the two are indistinguishable downstream: a
             # spec never opened contributes no task lines, and no task lines is what a
@@ -342,7 +352,7 @@ if spec_root.is_dir():
             unreadable.append((str(spec.relative_to(ROOT)), str(exc)))
             continue
         try:
-            task_lines = gate_task_lines(spec, spec_text)
+            task_lines = gate_task_lines(spec, spec_raw)
         except RuntimeError as exc:
             unrun.append((str(spec.relative_to(ROOT)), str(exc)))
             continue
