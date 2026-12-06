@@ -1,5 +1,5 @@
 # Spec: a Tasks section the parser cannot see reads as a spec with nothing written
-- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: draft
+- Slug: 299-tasks-the-parser-cannot-see   Issue: 299   Type: bug   Status: approved
 - Author: m0m0i   Date: 2026-12-06
 
 ## 1. Requirements (WHAT / WHY)
