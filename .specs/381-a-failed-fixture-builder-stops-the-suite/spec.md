@@ -1,5 +1,5 @@
 # Spec: a fixture builder that fails or is undefined stops the suite
-- Slug: 381-a-failed-fixture-builder-stops-the-suite   Issue: 381   Type: bug   Status: draft
+- Slug: 381-a-failed-fixture-builder-stops-the-suite   Issue: 381   Type: bug   Status: approved
 - Author: m0m0i   Date: 2026-12-07
 
 ## 1. Requirements (WHAT / WHY)
@@ -24,10 +24,10 @@
   - `qg_repo` and `run_qg`, defined twice: #385.
 
 ### Clarifications
-Asked on 2026-12-07 and not yet answered. Design and Tasks below are written on the recommended answers, and each says what leaves if the answer is the other one.
-- **Q1. Do the builders' own statuses (way 3, AC4) stay in this issue?** Recommended: yes. #381's Expected names them, and AC1 to AC3 are what make a builder's status mean anything, so they land first and AC4 after, in one pull request. The other answer: AC4 and T2 leave for an issue of their own, and a half-built fixture stays a silent false pass until it ships.
-- **Q2. Does the suite's working directory move under `$TMP` for every case (AC5)?** Recommended: yes. It is the one defence for a command the guard cannot see, a helper that is not a builder, and it would have contained both incidents; the checkout was the common factor in them. It changes where every case stands, which is wider than the issue's title. The other answer: AC5 and T3 leave, and "nothing outside `$TMP` is written" holds for builders only.
-- **Q3. Is AC4 shown by two injected failures per builder, and not by every step of every builder?** Recommended: yes. The mechanism in Design applies to every step by construction, and the two failures pin that it is applied; a failure injected at each of about 450 builder lines is a suite of its own. The other answer changes T2's size, not its design.
+Asked on 2026-12-07, answered by the maintainer on 2026-12-15 with the recommended answer to each.
+- **Q1. Do the builders' own statuses (way 3, AC4) stay in this issue?** Yes. #381's Expected names them, and AC1 to AC3 are what make a builder's status mean anything, so they land first and AC4 after, in one pull request.
+- **Q2. Does the suite's working directory move under `$TMP` for every case (AC5)?** Yes. It is the one defence for a command the guard cannot see, a helper that is not a builder, and the checkout was the common factor in both incidents. It changes where every case stands, which is wider than the issue's title.
+- **Q3. Is AC4 shown by two injected failures per builder, and not by every step of every builder?** Yes. The mechanism in Design applies to every step by construction, and the two failures pin that it is applied.
 
 ## 2. Design (HOW)
 - Fix approach, and why this rather than the narrower or wider fix:
