@@ -1,5 +1,5 @@
 # Spec: a fixture builder that fails or is undefined stops the suite
-- Slug: 381-a-failed-fixture-builder-stops-the-suite   Issue: 381   Type: bug   Status: approved
+- Slug: 381-a-failed-fixture-builder-stops-the-suite   Issue: 381   Type: bug   Status: done
 - Author: m0m0i   Date: 2026-12-07
 
 ## 1. Requirements (WHAT / WHY)
