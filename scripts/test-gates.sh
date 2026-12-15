@@ -37,6 +37,8 @@ trap 'rm -rf "$TMP"' EXIT
 # A case gets its fixture through `fixture`, or the suite stops (#381). A builder says where its
 # fixture is, and a path nobody checked may be empty, which `cd` accepts. `fixture` keeps the
 # builder's status, takes only an existing directory under $TMP, and assigns after both.
+# The builder runs under `set -e` in a subshell of its own, so a failed step of its setup is its
+# status, and no builder has to chain its steps by hand.
 # `fixture_abort` is the one way out: one line on stderr, a mark, exit 1. The mark is for a stop
 # inside a `$(…)` or a `( … )`, where `exit` ends that shell alone: the suite reads it before it
 # asks for another fixture, before it reports another result, and before its count.
@@ -51,7 +53,7 @@ fixture() { # fixture <variable> <builder> [<argument>...] — for a builder tha
   fixture_stopped
   _fx_v=$1; _fx_b=$2; shift 2
   case $_fx_v in ''|[!A-Za-z_]*|*[!A-Za-z_0-9]*) fixture_abort "$_fx_b" "[$_fx_v] is not a variable name" ;; esac
-  _fx_s=0; _fx_p=$("$_fx_b" "$@") || _fx_s=$?
+  _fx_s=0; _fx_p=$(set -e; "$_fx_b" "$@") || _fx_s=$?
   [ "$_fx_s" -eq 0 ] || fixture_abort "$_fx_b" "status $_fx_s"
   case $_fx_p in "$TMP"/?*) ;; *) fixture_abort "$_fx_b" "it gave back [$_fx_p], which is not under \$TMP" ;; esac
   [ -d "$_fx_p" ] || fixture_abort "$_fx_b" "it gave back [$_fx_p], which is not a directory"
@@ -61,7 +63,7 @@ fixture_at() { # fixture_at <builder> <directory> [<argument>...] — for a buil
   fixture_stopped
   _fx_b=$1; shift
   case $1 in "$TMP"/?*) ;; *) fixture_abort "$_fx_b" "it was told to build at [$1], which is not under \$TMP" ;; esac
-  _fx_s=0; "$_fx_b" "$@" || _fx_s=$?
+  ( set -e; "$_fx_b" "$@" ); _fx_s=$?
   [ "$_fx_s" -eq 0 ] || fixture_abort "$_fx_b" "status $_fx_s"
   [ -d "$1" ] || fixture_abort "$_fx_b" "it left [$1], which is not a directory"
 }
@@ -302,9 +304,11 @@ case "$out$err" in *"exit=2"*"cannot be read"*) report "unreadable spec blocks r
 #    nothing, and a bare value was expanded by the shell against the repo root, which in
 #    a src/ layout also matches nothing. A gate that silently stops checking is worse
 #    than one that was never installed, so all three spellings are pinned.
+# Each spelling has a fixture of its own: two of the three differ only in their quotes (#381).
+globs_n=0
 for spelling in "'*.txt'" '*.txt' ':(glob)**/*.txt'; do
-  name=$(printf '%s' "$spelling" | tr -d ' ')
-  fixture r make_repo "globs$(echo "$name" | tr -cd 'a-z')" 0 "$spelling"
+  globs_n=$((globs_n + 1))
+  fixture r make_repo "globs$globs_n" 0 "$spelling"
   printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
   ( cd "$r" && echo four >> src/main.txt && git commit -qam more ) >/dev/null 2>&1
   out=$(run_gate "$r")
@@ -18119,52 +18123,52 @@ fi
 # This section is last: it calls every builder, and a builder is defined in the section that uses it.
 
 # The builders: the functions that make a fixture and say where. `path` prints the directory it
-# made; `at` is told the directory. Each row is a builder and arguments it builds with, and the
-# case under AC6 fails on a *_repo function with no row here.
+# made; `at` is told the directory. Each row is that, whether the builder runs git, the builder,
+# and arguments it builds with. The case under AC6 fails on a *_repo function with no row here.
 fixture_builders() { cat <<'FIXTURE_BUILDERS'
-path make_repo fxb-make_repo 0
-path agy_digest_repo fxb-agy_digest_repo
-path allowlist_repo fxb-allowlist_repo
-path anchor_repo fxb-anchor_repo '- Owns: x'
-path antigravity_repo fxb-antigravity_repo 1
-path bs_repo fxb-bs_repo
-path bt_repo fxb-bt_repo
-path cascade_repo fxb-cascade_repo bootstrap
-path contract_repo fxb-contract_repo
-path contracts_repo fxb-contracts_repo
-path cpath_repo fxb-cpath_repo
-path docset_repo fxb-docset_repo full
-path fences_repo fxb-fences_repo
-path ghg_reg_repo fxb-ghg_reg_repo
-path hf_repo fxb-hf_repo
-path hook_repo fxb-hook_repo
-path leak_repo fxb-leak_repo
-path lock_repo fxb-lock_repo
-path manifest_repo fxb-manifest_repo
-path pg_repo fxb-pg_repo
-path qg_repo fxb-qg_repo
-path qgp_repo fxb-qgp_repo
-path readme_repo fxb-readme_repo
-path receipt_repo fxb-receipt_repo
-path shaped_repo fxb-shaped_repo '## 3. Tasks'
-path specs_repo fxb-specs_repo
-path t3_repo fxb-t3_repo true
-path t4_repo fxb-t4_repo
-path templates_repo fxb-templates_repo
-path uw_repo fxb-uw_repo 0
-path vbump_repo fxb-vbump_repo
-path whole_spec_repo fxb-whole_spec_repo '# Spec: feature'
-path anc_git fxb-anc_git
-path init_tree fxb-init_tree bootstrap
-path install_reviewers fxb-install_reviewers .claude/agents
-path docset_repo_tpl fxb-docset_repo_tpl
-path ghg_fake fxb-ghg_fake 'x = 1'
-path ghg_checkout fxb-ghg_checkout
-path adopted_tree fxb-adopted_tree
-path nomode_tree fxb-nomode_tree
-path mutate_agy_template fxb-mutate_agy_template 'pass'
-at sib_docs_repo "$TMP/fxb-sib_docs_repo"
-at st_repo "$TMP/fxb-st_repo"
+path git make_repo fxb-make_repo 0
+path git agy_digest_repo fxb-agy_digest_repo
+path - allowlist_repo fxb-allowlist_repo
+path - anchor_repo fxb-anchor_repo '- Owns: x'
+path git antigravity_repo fxb-antigravity_repo 1
+path git bs_repo fxb-bs_repo
+path - bt_repo fxb-bt_repo
+path git cascade_repo fxb-cascade_repo bootstrap
+path git contract_repo fxb-contract_repo
+path - contracts_repo fxb-contracts_repo
+path - cpath_repo fxb-cpath_repo
+path - docset_repo fxb-docset_repo full
+path git fences_repo fxb-fences_repo
+path git ghg_reg_repo fxb-ghg_reg_repo
+path git hf_repo fxb-hf_repo
+path git hook_repo fxb-hook_repo
+path git leak_repo fxb-leak_repo
+path git lock_repo fxb-lock_repo
+path - manifest_repo fxb-manifest_repo
+path git pg_repo fxb-pg_repo
+path git qg_repo fxb-qg_repo
+path git qgp_repo fxb-qgp_repo
+path - readme_repo fxb-readme_repo
+path - receipt_repo fxb-receipt_repo
+path git shaped_repo fxb-shaped_repo '## 3. Tasks'
+path - specs_repo fxb-specs_repo
+path git t3_repo fxb-t3_repo true
+path git t4_repo fxb-t4_repo
+path - templates_repo fxb-templates_repo
+path git uw_repo fxb-uw_repo 0
+path git vbump_repo fxb-vbump_repo
+path git whole_spec_repo fxb-whole_spec_repo '# Spec: feature'
+path git anc_git fxb-anc_git
+path - init_tree fxb-init_tree bootstrap
+path - install_reviewers fxb-install_reviewers .claude/agents
+path - docset_repo_tpl fxb-docset_repo_tpl
+path - ghg_fake fxb-ghg_fake 'x = 1'
+path - ghg_checkout fxb-ghg_checkout
+path - adopted_tree fxb-adopted_tree
+path - nomode_tree fxb-nomode_tree
+path - mutate_agy_template fxb-mutate_agy_template 'pass'
+at git sib_docs_repo "$TMP/fxb-sib_docs_repo"
+at git st_repo "$TMP/fxb-st_repo"
 FIXTURE_BUILDERS
 }
 
@@ -18172,7 +18176,7 @@ FIXTURE_BUILDERS
 # row in fixture_builders, and every row these files do not define or never ask `fixture` for.
 # Comment lines and heredoc bodies are not commands. Nothing printed is a pass.
 fixture_lint() {
-  awk -v names="$(fixture_builders | awk '{ printf "%s ", $2 }')" -v q="'" '
+  awk -v names="$(fixture_builders | awk '{ printf "%s ", $3 }')" -v q="'" '
     BEGIN {
       n = split(names, N, " "); alt = N[1]; row[N[1]] = 1
       for (i = 2; i <= n; i++) { alt = alt "|" N[i]; row[N[i]] = 1 }
@@ -18221,7 +18225,8 @@ fx_said() {
 
 # 483. #381 AC1 — a builder that is not defined when a case asks for it stops the shell that asked,
 #      before its next command, with one line naming the builder; and when that shell is a `$(…)`
-#      of the suite, the suite stops before it reports another result.
+#      of the suite, the suite stops before it reports another result or asks for another fixture.
+fx_good() { mkdir -p "$TMP/fx-good"; echo "$TMP/fx-good"; }
 bad=""
 out=$(fx_try 483a 'fixture fx_r fx_absent x')
 [ "$out" = 1 ] || bad="$bad[asked-in-the-shell=$out] "
@@ -18231,6 +18236,9 @@ out=$(fx_try 483b 'fx_x=$(fixture fx_r fx_absent x; echo "$fx_r"); echo after; r
 [ "$out" = 1 ] || bad="$bad[asked-in-a-substitution=$out] "
 [ "$(cat "$TMP/fx-483b.out")" = after ] || bad="$bad[reported-after-a-stop=$(cat "$TMP/fx-483b.out")] "
 [ "$(fx_said 483b fx_absent 'status 127')" = 1 ] || bad="$bad[substitution-line=$(cat "$TMP/fx-483b.err")] "
+out=$(fx_try 483c 'fx_x=$(fixture fx_r fx_absent x; echo "$fx_r"); fixture fx_r fx_good; echo "$fx_r"')
+[ "$out" = 1 ] || bad="$bad[asked-again-after-a-stop=$out] "
+[ ! -s "$TMP/fx-483c.out" ] || bad="$bad[built-after-a-stop=$(cat "$TMP/fx-483c.out")] "
 [ -z "$bad" ] && report "fixture: a builder that is not defined stops the suite, and names it" ok \
   || report "fixture: a builder that is not defined stops the suite, and names it" no "$bad"
 
@@ -18259,7 +18267,6 @@ fx_says_nothing() { :; }
 fx_says_root() { echo "$ROOT"; }
 fx_says_missing() { echo "$TMP/fx-485-never-made"; }
 fx_says_file() { echo x > "$TMP/fx-485-file"; echo "$TMP/fx-485-file"; }
-fx_good() { mkdir -p "$TMP/fx-485-good"; echo "$TMP/fx-485-good"; }
 fx_at_fails() { return 4; }
 fx_at_idle() { :; }
 fx_at_good() { mkdir -p "$1"; }
@@ -18276,7 +18283,7 @@ for fx_b in fx_says_missing fx_says_file; do
 done
 out=$(fx_try 485c 'fixture fx_r fx_good; echo "$fx_r"')
 [ "$out" = "0+on" ] || bad="$bad[good=$out] "
-[ "$(cat "$TMP/fx-485c.out")" = "$TMP/fx-485-good" ] || bad="$bad[good-assigned=$(cat "$TMP/fx-485c.out")] "
+[ "$(cat "$TMP/fx-485c.out")" = "$TMP/fx-good" ] || bad="$bad[good-assigned=$(cat "$TMP/fx-485c.out")] "
 [ ! -s "$TMP/fx-485c.err" ] || bad="$bad[good-said=$(cat "$TMP/fx-485c.err")] "
 out=$(fx_try 485d 'fixture "fx r" fx_good')
 [ "$out" = 1 ] || bad="$bad[bad-name=$out] "
@@ -18316,6 +18323,37 @@ case "$out" in *"names uw_repo, which these files never ask fixture for"*) ;; *)
 case "$out" in *"names make_repo, which these files never ask fixture for"*) bad="$bad[asked-row-found] " ;; esac
 [ -z "$bad" ] && report "fixture: no builder is called outside it, and the check that says so can fail" ok \
   || report "fixture: no builder is called outside it, and the check that says so can fail" no "$bad"
+
+# 487. #381 AC4 — every builder ends non-zero when a step of its setup fails, so the suite stops:
+#      under a $TMP nothing can be created in, and, for each that runs git, under a git that fails.
+#      Each row also builds when nothing is wrong, and a row that says it runs no git builds under
+#      the failing one. The line names the builder that failed, which for a builder made of another
+#      is the inner one.
+mkdir -p "$TMP/fx-487-bin"; printf '#!/bin/sh\nexit 1\n' > "$TMP/fx-487-bin/git"; chmod +x "$TMP/fx-487-bin/git"
+echo x > "$TMP/fx-487-file"
+fixture_builders > "$TMP/fx-487-rows"
+bad=""; fx_rows=0
+while IFS= read -r fx_row <&3; do
+  fx_rows=$((fx_rows + 1))
+  fx_kind=${fx_row%% *}; fx_row=${fx_row#* }; fx_git=${fx_row%% *}; fx_row=${fx_row#* }; fx_b=${fx_row%% *}
+  if [ "$fx_kind" = at ]; then fx_ask="fixture_at $fx_row"; else fx_ask="fixture fx_r $fx_row"; fi
+  out=$(fx_try 487 "$fx_ask")
+  [ "$out" = "0+on" ] || bad="$bad[$fx_b-builds=$out: $(tail -n 2 "$TMP/fx-487.err")] "
+  out=$(fx_try 487 "TMP=\"\$TMP/fx-487-file/x\"; $fx_ask")
+  [ "$out" = 1 ] || bad="$bad[$fx_b-no-tmp=$out] "
+  [ "$(fx_said 487 '[a-z_0-9]*' 'status [1-9]')" = 1 ] || bad="$bad[$fx_b-no-tmp-line=$(grep '^test-gates: ' "$TMP/fx-487.err")] "
+  fx_ask=$(printf '%s\n' "$fx_ask" | sed 's/fxb-/fxg-/')
+  out=$(fx_try 487 "PATH=\"\$TMP/fx-487-bin:\$PATH\"; $fx_ask")
+  if [ "$fx_git" = git ]; then
+    [ "$out" = 1 ] || bad="$bad[$fx_b-no-git=$out] "
+    [ "$(fx_said 487 '[a-z_0-9]*' 'status [1-9]')" = 1 ] || bad="$bad[$fx_b-no-git-line=$(grep '^test-gates: ' "$TMP/fx-487.err")] "
+  else
+    [ "$out" = "0+on" ] || bad="$bad[$fx_b-runs-git-after-all=$out] "
+  fi
+done 3< "$TMP/fx-487-rows"
+[ "$fx_rows" -gt 0 ] || bad="$bad[no-rows] "
+[ -z "$bad" ] && report "fixture: every builder ends non-zero when a step of its setup fails" ok \
+  || report "fixture: every builder ends non-zero when a step of its setup fails" no "$bad"
 
 fixture_stopped
 printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
