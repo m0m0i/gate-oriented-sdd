@@ -34,6 +34,10 @@ unset GATE_SDD_HOOKS GATE_SDD_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT CLAUDE_ENV_FILE CLA
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# The suite stands in a directory of its own, so that a command given an empty path runs there
+# and not in the checkout it was started from (#381).
+mkdir "$TMP/.suite-cwd" && cd "$TMP/.suite-cwd" || exit 1
+
 # A case gets its fixture through `fixture`, or the suite stops (#381). A builder says where its
 # fixture is, and a path nobody checked may be empty, which `cd` accepts. `fixture` keeps the
 # builder's status, takes only an existing directory under $TMP, and assigns after both.
@@ -18354,6 +18358,16 @@ done 3< "$TMP/fx-487-rows"
 [ "$fx_rows" -gt 0 ] || bad="$bad[no-rows] "
 [ -z "$bad" ] && report "fixture: every builder ends non-zero when a step of its setup fails" ok \
   || report "fixture: every builder ends non-zero when a step of its setup fails" no "$bad"
+
+# 488. #381 AC5 — the suite stands in a directory of its own under $TMP, and is still there after
+#      the last case, so a command given an empty path runs there and not in the checkout.
+bad=""
+[ "$(pwd)" = "$TMP/.suite-cwd" ] || bad="$bad[stands-in=$(pwd)] "
+fx_e=""
+[ "$(cd "$fx_e" && pwd)" = "$TMP/.suite-cwd" ] || bad="$bad[an-empty-path-is=$(cd "$fx_e" && pwd)] "
+[ "$(cd "$fx_e" && git rev-parse --show-toplevel 2>/dev/null)" != "$ROOT" ] || bad="$bad[an-empty-path-is-the-checkout] "
+[ -z "$bad" ] && report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" ok \
+  || report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" no "$bad"
 
 fixture_stopped
 printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"

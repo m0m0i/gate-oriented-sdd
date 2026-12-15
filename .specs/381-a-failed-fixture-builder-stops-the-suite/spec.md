@@ -54,5 +54,5 @@ Asked on 2026-12-07, answered by the maintainer on 2026-12-15 with the recommend
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
 - [x] T1: cases for AC1, AC2 and AC3, each in a subshell with a builder defined there — red, then `fixture`, `fixture_at` and `fixture_abort`, the mechanical rewrite of every call, and AC6's case over the calls — green; the whole run's output compared with the base under macOS `sh` and `dash` (AC1–AC3, AC6, AC7)
 - [x] T2: AC4's case over the table of builders, a `$TMP` under a regular file for each and a failing `git` first on `PATH` for each that runs it — red, then `set -e` in `fixture`'s substitution, the builders the first whole run stops falsely, and AC6's half over the table — green (AC4, AC6)
-- [ ] T3: a case that the suite stands in a directory of its own under `$TMP` — red, then the change of directory and each relative path the whole run shows — green (AC5)
+- [x] T3: a case that the suite stands in a directory of its own under `$TMP` — red, then the change of directory and each relative path the whole run shows — green (AC5)
 - [ ] T4: run each named mutation against its case and record the result under Design; the whole run's output compared with the base under both shells once more; every validator and `sh hooks/harness-checks.sh` green (AC7, AC8)
