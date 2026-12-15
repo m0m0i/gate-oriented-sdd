@@ -18246,11 +18246,13 @@ out=$(fx_try 483c 'fx_x=$(fixture fx_r fx_absent x; echo "$fx_r"); fixture fx_r 
 [ -z "$bad" ] && report "fixture: a builder that is not defined stops the suite, and names it" ok \
   || report "fixture: a builder that is not defined stops the suite, and names it" no "$bad"
 
-# 484. #381 AC2 — a builder that ends non-zero stops the suite: by its own status, by an unbound
-#      variable under `set -u`, and from inside another builder, where the line is printed once.
+# 484. #381 AC2, AC4 — a builder that ends non-zero stops the suite: by its own status, by an unbound
+#      variable under `set -u`, by a step that fails in the middle of its setup, and from inside
+#      another builder, where the line is printed once.
 fx_ends_3() { mkdir -p "$TMP/fx-484"; echo "$TMP/fx-484"; return 3; }
 fx_unbound() { echo "$TMP/fx-484$fx_never_set_381"; }
 fx_outer() { fixture fxo_in fx_ends_3; echo "$fxo_in"; }
+fx_half() { mkdir -p "$TMP/fx-484-half"; false; echo "$TMP/fx-484-half"; }
 bad=""
 out=$(fx_try 484a 'fixture fx_r fx_ends_3')
 [ "$out" = 1 ] || bad="$bad[status=$out] "
@@ -18258,6 +18260,9 @@ out=$(fx_try 484a 'fixture fx_r fx_ends_3')
 out=$(fx_try 484b 'fixture fx_r fx_unbound')
 [ "$out" = 1 ] || bad="$bad[unbound=$out] "
 [ "$(grep -c '^test-gates: fixture builder fx_unbound failed: status [1-9]' "$TMP/fx-484b.err")" = 1 ] || bad="$bad[unbound-line=$(cat "$TMP/fx-484b.err")] "
+out=$(fx_try 484d 'fixture fx_r fx_half')
+[ "$out" = 1 ] || bad="$bad[half-built=$out] "
+[ "$(fx_said 484d fx_half 'status 1')" = 1 ] || bad="$bad[half-built-line=$(cat "$TMP/fx-484d.err")] "
 out=$(fx_try 484c 'fixture fx_r fx_outer')
 [ "$out" = 1 ] || bad="$bad[nested=$out] "
 [ "$(fx_said 484c fx_ends_3 'status 3')" = 1 ] || bad="$bad[nested-line=$(cat "$TMP/fx-484c.err")] "
@@ -18266,7 +18271,8 @@ out=$(fx_try 484c 'fixture fx_r fx_outer')
 
 # 485. #381 AC3 — a builder that ends 0 without an existing directory under $TMP to show stops the
 #      suite; one that has a directory is assigned and the case carries on. The same for a builder
-#      that is told where to build, and for a name `fixture` cannot assign to.
+#      that is told where to build, which also stops on a step that fails in the middle of its setup
+#      (AC4), and for a name `fixture` cannot assign to.
 fx_says_nothing() { :; }
 fx_says_root() { echo "$ROOT"; }
 fx_says_missing() { echo "$TMP/fx-485-never-made"; }
@@ -18274,6 +18280,7 @@ fx_says_file() { echo x > "$TMP/fx-485-file"; echo "$TMP/fx-485-file"; }
 fx_at_fails() { return 4; }
 fx_at_idle() { :; }
 fx_at_good() { mkdir -p "$1"; }
+fx_at_half() { mkdir -p "$1"; false; echo late > "$1/late"; }
 bad=""
 for fx_b in fx_says_nothing fx_says_root; do
   out=$(fx_try 485a "fixture fx_r $fx_b")
@@ -18301,6 +18308,9 @@ out=$(fx_try 485f 'fixture_at fx_at_idle "$TMP/fx-485-at-idle"')
 out=$(fx_try 485g 'fixture_at fx_at_good "$ROOT/fx-485-outside"')
 [ "$out" = 1 ] || bad="$bad[at-outside=$out] "
 [ ! -e "$ROOT/fx-485-outside" ] || { bad="$bad[at-outside-built] "; rmdir "$ROOT/fx-485-outside"; }
+out=$(fx_try 485i 'fixture_at fx_at_half "$TMP/fx-485-at-half"')
+[ "$out" = 1 ] || bad="$bad[at-half-built=$out] "
+[ "$(fx_said 485i fx_at_half 'status 1')" = 1 ] || bad="$bad[at-half-built-line=$(cat "$TMP/fx-485i.err")] "
 out=$(fx_try 485h 'fixture_at fx_at_good "$TMP/fx-485-at-good"')
 [ "$out" = "0+on" ] || bad="$bad[at-good=$out] "
 [ -z "$bad" ] && report "fixture: a case gets an existing directory under \$TMP, or the suite stops" ok \
