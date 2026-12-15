@@ -6426,9 +6426,11 @@ case "$(cat "$TMP/dgout")" in *"degraded"*) c1=ok ;; *) c1=no ;; esac
 #      migrated project is told what to set rather than told to re-copy a file that should not
 #      exist.
 lib_elsewhere() { # lib_elsewhere <name> — a directory holding only the plugin's gate-lib.sh
-  mkdir -p "$TMP/$1/hooks" && cp "$ROOT/hooks/gate-lib.sh" "$TMP/$1/hooks/" && echo "$TMP/$1"
+  mkdir -p "$TMP/$1/hooks"
+  cp "$ROOT/hooks/gate-lib.sh" "$TMP/$1/hooks/"
+  echo "$TMP/$1"
 }
-L=$(lib_elsewhere lib-plugin)
+fixture L lib_elsewhere lib-plugin
 fixture r anchor_repo anc-env-var '- Owns: x'; rm -f "$r/hooks/gate-lib.sh"
 out=$( cd "$r" && GATE_SDD_HOOKS="$L/hooks" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 [ "$out" = "0" ] && a=ok || a="no(exit=$out: $(head -c 120 "$TMP/aerr"))"
@@ -6441,7 +6443,7 @@ out=$( cd "$r" && env -u GATE_SDD_HOOKS -u CLAUDE_PLUGIN_ROOT sh assets/check-st
 case "$err" in *GATE_SDD_HOOKS*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *CLAUDE_PLUGIN_ROOT*) c3=ok ;; *) c3=no ;; esac
 # The pin: a copy beside the check wins over a plugin root whose library is broken.
-B=$(lib_elsewhere lib-broken); : > "$B/hooks/gate-lib.sh"
+fixture B lib_elsewhere lib-broken; : > "$B/hooks/gate-lib.sh"
 fixture r anchor_repo anc-local-wins '- Owns: x'
 out=$( cd "$r" && CLAUDE_PLUGIN_ROOT="$B" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 [ "$out" = "0" ] && d=ok || d="no(exit=$out: $(head -c 120 "$TMP/aerr"))"
@@ -10621,7 +10623,8 @@ manifest_repo() {
   [ -f "$ROOT/.claude-plugin/hooks.json" ] && cp "$ROOT/.claude-plugin/hooks.json" "$r/.claude-plugin/"
   for f in "$ROOT"/hooks/*.sh; do cp "$f" "$r/hooks/"; done
   # #304 AC8: this repository's own Stop timeouts, held to gate-lib.sh's ceilings with the plugin's.
-  mkdir -p "$r/.claude/agents" && cp "$ROOT/.claude/settings.json" "$r/.claude/"
+  mkdir -p "$r/.claude/agents"
+  cp "$ROOT/.claude/settings.json" "$r/.claude/"
   cp "$ROOT/.claude/agents/gate-sdd-reviewer.md" "$r/.claude/agents/"
   printf '# AGENTS\n' > "$r/AGENTS.md"
   cp -R "$ROOT/reviewers" "$r/reviewers"
@@ -11299,11 +11302,11 @@ leak_repo() {  # $1 = name. A git repo holding only the guard's own copy, which 
   cp "$ROOT"/scripts/git-hooks/*.sh "$r/scripts/git-hooks/"
   ( cd "$r" && git init -q -b main && git config user.email t@t && git config user.name t \
     && mkdir -p .git/info .git/hooks && printf 'scripts/git-hooks/\n' >> .git/info/exclude \
-    && git add -A && git commit -qm init \
-    && for lk_h in scripts/git-hooks/*.sh; do
-         lk_h=${lk_h##*/}; lk_h=${lk_h%.sh}
-         [ "$lk_h" = shim ] || { cp scripts/git-hooks/shim.sh ".git/hooks/$lk_h" && chmod +x ".git/hooks/$lk_h"; }
-       done ) >/dev/null 2>&1
+    && git add -A && git commit -qm init ) >/dev/null 2>&1
+  for lk_h in "$r"/scripts/git-hooks/*.sh; do
+    lk_h=${lk_h##*/}; lk_h=${lk_h%.sh}
+    if [ "$lk_h" != shim ]; then cp "$r/scripts/git-hooks/shim.sh" "$r/.git/hooks/$lk_h"; chmod +x "$r/.git/hooks/$lk_h"; fi
+  done
   echo "$r"
 }
 # Every run gets a synthetic pattern file and a HOME under $TMP, so no case reads the list of
@@ -11998,15 +12001,15 @@ out=$(run_leak "$lk_r"); [ "$out" = 0 ] && t0=ok || t0="exit=$out"
 out=$(run_leak "$lk_r" "" "" "" --public-only); [ "$out" = 0 ] || t0="$t0+public-only-exit=$out"
 
 # No directory: mktemp fails, or prints a path where there is none.
-lk_s=$(lk_shim fails 'exit 1')
+fixture lk_s lk_shim fails 'exit 1'
 t1=$(lk_tiers "$lk_s" 'mktemp -d made no directory')
 t2=$(lk_tiers "$lk_s" 'mktemp -d made no directory' --public-only)
-lk_s=$(lk_shim no-dir "printf '%s\\n' '$TMP/lkg-tiers-not-made'")
+fixture lk_s lk_shim no-dir "printf '%s\\n' '$TMP/lkg-tiers-not-made'"
 t3=$(lk_tiers "$lk_s" 'mktemp -d made no directory')
 t4=$(lk_tiers "$lk_s" 'mktemp -d made no directory' --public-only)
 
 # A directory the public tier cannot be written into: a directory already has its name.
-lk_s=$(lk_shim no-write "mkdir -p '$TMP/lkg-tiers/public' && printf '%s\\n' '$TMP/lkg-tiers'")
+fixture lk_s lk_shim no-write "mkdir -p '$TMP/lkg-tiers/public' && printf '%s\\n' '$TMP/lkg-tiers'"
 t5=$(lk_tiers "$lk_s" 'the public tier could not be written' --public-only)
 t6=$(lk_tiers "$lk_s" 'the public tier could not be written')
 
@@ -12052,19 +12055,20 @@ b6=$(lk_plant lkg-b-control-other 'zq_hash' "$p")
 #      file's name, which no write goes through, whoever runs the suite.
 lk_unwritable() {  # $1 = name, $2 = the file in the tiers' directory that cannot be written. Prints
                    # the directory of a mktemp that makes such a directory.
-  lk_shim "$1" "mkdir -p '$TMP/lkg-tiers-$1' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-tiers-$1/$2' || exit 1" \
+  fixture lk_u lk_shim "$1" "mkdir -p '$TMP/lkg-tiers-$1' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-tiers-$1/$2' || exit 1" \
     "printf '%s\\n' '$TMP/lkg-tiers-$1'"
+  printf '%s' "$lk_u"
 }
 fixture lk_r leak_repo lkg-t-writes; printf 'a line holding ZQ_Fold here\n' > "$lk_r/note.md"
 
 # The control: under the real mktemp the hit is found.
 out=$(run_leak "$lk_r"); w0=$(lk_report 1 'LEAK [fail ignore-case] note.md line(s): 1')
 
-lk_s=$(lk_unwritable w-section 'fail ignore-case')
+fixture lk_s lk_unwritable w-section 'fail ignore-case'
 w1=$(lk_tiers "$lk_s" 'could not be written to the temporary directory')
 case "$(cat "$TMP/lkout" "$TMP/lkerr")" in *[Zz][Qq]_*) w1="$w1+a pattern is printed" ;; esac
 # The line numbers beside a section are what an invalid expression is reported by.
-lk_s=$(lk_unwritable w-at 'fail ignore-case.at')
+fixture lk_s lk_unwritable w-at 'fail ignore-case.at'
 w2=$(lk_tiers "$lk_s" 'could not be written to the temporary directory')
 case "$(cat "$TMP/lkout" "$TMP/lkerr")" in *[Zz][Qq]_*) w2="$w2+a pattern is printed" ;; esac
 
@@ -12182,7 +12186,7 @@ a2=$(lk_refused --public-only --text --public-only)
 # 435. #360 AC12 — the guard's temporary directory holds the patterns and whatever it was given
 #      to scan, so it is gone on every exit: a clean run, a hit, and a fault after it was made.
 #      The mktemp is a stand-in that makes a directory this case can look for.
-lk_s=$(lk_shim tmp-kept "mkdir -p '$TMP/lkg-tmp-kept' && printf '%s\\n' '$TMP/lkg-tmp-kept'")
+fixture lk_s lk_shim tmp-kept "mkdir -p '$TMP/lkg-tmp-kept' && printf '%s\\n' '$TMP/lkg-tmp-kept'"
 lk_gone() {  # the input as printf takes it, then run_leak's $2 on. Prints the status, and
              # `+kept` when the directory outlived the run.
   printf "$1" > "$TMP/lkg-in"; shift
@@ -12446,12 +12450,12 @@ lk_git() {  # $1 = name, $2 = the subcommand that fails. Prints the directory to
   printf '%s' "$lk_d"
 }
 fixture r leak_repo lkg-h-partial; printf 'clean\nZq_Exact\n' > "$r/note.md"; lk_ci "$r" 'adds it'
-lk_s=$(lk_git log log)
+fixture lk_s lk_git log log
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 [ "$out" = 1 ] && grep -q 'git could not read the commits' "$TMP/lkerr" && h12=ok || h12="exit=$out"
 case "$(cat "$TMP/lkout")" in *clean*) h12="$h12+says-clean" ;; esac
 # A hit the second read cannot place is still a failure, reported against the set.
-lk_s=$(lk_git cat-file cat-file)
+fixture lk_s lk_git cat-file cat-file
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 h13=$(lk_report 1 'LEAK [fail] in the commits scanned, at a place the second read did not find')
 lk_o=$(cd "$r" && git rev-parse HEAD:note.md)
@@ -12937,7 +12941,7 @@ LKG_PAT2="$TMP/lkg-patterns-anchored"; printf '%s\n' '[fail]' '^Zq_Start' 'Zq_En
 
 # --staged, when git cannot list what is staged: an empty listing is not "nothing is staged".
 fixture r leak_repo lkg-z-staged; printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
-lk_s=$(lk_git diff diff)
+fixture lk_s lk_git diff diff
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --staged)
 [ "$out" = 1 ] && grep -q 'git could not list what is staged' "$TMP/lkerr" && z0=ok || z0="exit=$out"
 case "$(cat "$TMP/lkout")" in *clean*) z0="$z0+says-clean" ;; esac
@@ -12999,11 +13003,11 @@ out=$(lk_git_in "$lk_p" push -q origin refs/tags/a-Zq_Exact-name:refs/tags/other
 # pre-push, when it has nowhere to write what it read: no directory, and a directory whose
 # files cannot be written. Neither is a push with nothing in it.
 lk_line="refs/heads/main $(lk_head "$lk_p") refs/heads/main 0000000000000000000000000000000000000000"
-lk_s=$(lk_shim push-no-tmp 'exit 1')
+fixture lk_s lk_shim push-no-tmp 'exit 1'
 out=$(printf '%s\n' "$lk_line" | ( PATH="$lk_s:$PATH"; export PATH; lk_pre_push "$lk_d" ))
 [ "$out" = 1 ] && grep -q 'mktemp -d made no directory to work in' "$TMP/lkerr" && z10=ok || z10="exit=$out"
-lk_s=$(lk_shim push-no-write "mkdir -p '$TMP/lkg-z-work' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-z-work/names' || exit 1" \
-  "printf '%s\\n' '$TMP/lkg-z-work'")
+fixture lk_s lk_shim push-no-write "mkdir -p '$TMP/lkg-z-work' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-z-work/names' || exit 1" \
+  "printf '%s\\n' '$TMP/lkg-z-work'"
 out=$(printf '%s\n' "$lk_line" | ( PATH="$lk_s:$PATH"; export PATH; lk_pre_push "$lk_d" ))
 [ "$out" != 0 ] && grep -q "the hook's temporary directory could not be written" "$TMP/lkerr" && z11=ok || z11="exit=$out"
 
@@ -15922,7 +15926,9 @@ grep -Fq '"EPICS.md"' "$ds_script" && c10=stale || c10=ok
 cascade_repo() {
   m=${2-}
   r="$TMP/$1"; mkdir -p "$r/scripts" "$r/.steering" "$r/docs"
-  [ -f "$ROOT/assets/check-document-cascade.py" ] && cp "$ROOT/assets/check-document-cascade.py" "$r/scripts/" && chmod +x "$r/scripts/check-document-cascade.py"
+  if [ -f "$ROOT/assets/check-document-cascade.py" ]; then
+    cp "$ROOT/assets/check-document-cascade.py" "$r/scripts/"; chmod +x "$r/scripts/check-document-cascade.py"
+  fi
   d=${3:-docs/}
   mkdir -p "$r/$d"
   {
@@ -16199,7 +16205,8 @@ out=$(run_docset "$r"); [ "$out" = "0" ] && c17=ok || c17="no($(cat "$TMP/derr")
 # matrix at the end takes each refusal's own words, applies them, and runs the check again.
 nomode_tree() { # nomode_tree <name> — init_tree with the `- Mode:` line removed
   fixture r init_tree "$1" bootstrap
-  grep -v '^- Mode:' "$r/.steering/tech.md" > "$r/.steering/tech.new" && mv "$r/.steering/tech.new" "$r/.steering/tech.md"
+  grep -v '^- Mode:' "$r/.steering/tech.md" > "$r/.steering/tech.new"
+  mv "$r/.steering/tech.new" "$r/.steering/tech.md"
   echo "$r"
 }
 inception_docs() { mkdir -p "$1/docs"; for f in PRD DESIGN BACKLOG; do printf 'x\n' > "$1/docs/$f.md"; done; }
@@ -18128,7 +18135,7 @@ fi
 
 # The builders: the functions that make a fixture and say where. `path` prints the directory it
 # made; `at` is told the directory. Each row is that, whether the builder runs git, the builder,
-# and arguments it builds with. The case under AC6 fails on a *_repo function with no row here.
+# and arguments it builds with. The case under AC6 fails on a builder with no row here.
 fixture_builders() { cat <<'FIXTURE_BUILDERS'
 path git make_repo fxb-make_repo 0
 path git agy_digest_repo fxb-agy_digest_repo
@@ -18171,37 +18178,95 @@ path - ghg_checkout fxb-ghg_checkout
 path - adopted_tree fxb-adopted_tree
 path - nomode_tree fxb-nomode_tree
 path - mutate_agy_template fxb-mutate_agy_template 'pass'
+path - lib_elsewhere fxb-lib_elsewhere
+path - lk_shim fxb-lk_shim 'exit 1'
+path - lk_unwritable fxb-lk_unwritable names
+path - lk_git fxb-lk_git log
 at git sib_docs_repo "$TMP/fxb-sib_docs_repo"
 at git st_repo "$TMP/fxb-st_repo"
 FIXTURE_BUILDERS
 }
 
-# fixture_lint <file>... — prints every builder call that goes round `fixture`, every *_repo with no
-# row in fixture_builders, and every row these files do not define or never ask `fixture` for.
-# Comment lines and heredoc bodies are not commands. Nothing printed is a pass.
+# fixture_lint <file>... — prints every builder call that goes round `fixture`, every builder with no
+# row in fixture_builders, every row these files do not define or never ask `fixture` for, and every
+# list of commands in a row's builder in which errexit does not see a failed step. Nothing printed
+# is a pass. Comment lines and heredoc bodies are not commands, and quoted text is not operators.
+#   A builder with no row is a function named *_repo, or one that makes a directory or asks `fixture`
+#   for one and whose last command prints $TMP/… or a variable it set to that. The fx_* doubles of
+#   this section's cases are not read for that.
+#   A list errexit sees into is `[ … ] && x` or `[ … ] || x` from the start of a line, a closing
+#   `|| true`, and a `( … )` list that holds no loop, `if`, `case` or brace group.
 fixture_lint() {
   awk -v names="$(fixture_builders | awk '{ printf "%s ", $3 }')" -v q="'" '
+    function bare(s,   o, i, c) {  # s without its quoted text and its comment; qst carries a quote over lines
+      o = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (qst == q) { if (c == q) qst = ""; continue }
+        if (c == "\\") { i++; continue }
+        if (qst == "\"") { if (c == "\"") qst = ""; continue }
+        if (c == q || c == "\"") { qst = c; continue }
+        if (c == "#" && (o == "" || substr(o, length(o)) ~ /[ \t;]/)) break
+        o = o c
+      }
+      return o
+    }
+    function prints_path(s,   w) {  # the last command prints $TMP/… or a variable set to that
+      if (!match(s, pr)) return 0
+      w = substr(s, RSTART, RLENGTH); sub(/^[^"]*"[$][{]?/, "", w); sub(/[^A-Za-z_0-9].*$/, "", w)
+      return (w == "TMP" || (w in pv))
+    }
     BEGIN {
       n = split(names, N, " "); alt = N[1]; row[N[1]] = 1
       for (i = 2; i <= n; i++) { alt = alt "|" N[i]; row[N[i]] = 1 }
       guard = "fixture(_at| [A-Za-z_][A-Za-z_0-9]*) (" alt ")([ \t;)]|$)"
       call = "([$][(][ \t]*|^[ \t]*|;[ \t]*|then[ \t]+|else[ \t]+|do[ \t]+|&&[ \t]*|[|][|][ \t]*|[{][ \t]+)(" alt ")([ \t;)]|$)"
       heredoc = "<<-?[ \t]*[" q "\"]?[A-Za-z_][A-Za-z_0-9]*"
+      pr = "(echo|printf " q "%s(\\\\n)?" q ")[ \t]+\"[$][^\" \t]*\"[ \t]*$"
+      cur = ""
     }
     tag != "" { t = $0; sub(/^\t+/, "", t); if (t == tag) tag = ""; next }
     /^[ \t]*#/ { next }
     {
-      line = $0
+      line = $0; body = $0; ondef = 0
       if (match(line, heredoc)) { tag = substr(line, RSTART, RLENGTH); sub("^<<-?[ \t]*[" q "\"]?", "", tag) }
       if (match(line, /^[A-Za-z_][A-Za-z_0-9]*\(\)/)) {
         d = substr(line, 1, RLENGTH - 2); defined[d] = 1
         if (d ~ /_repo$/ && !(d in row)) print FILENAME ":" FNR ": " d " is a builder by its name and has no row in fixture_builders"
+        cur = d; at = FNR; mk = 0; grp = 0; last = ""; qst = ""; split("", pv); ondef = 1
+        body = substr(line, RLENGTH + 1); sub(/^[ \t]*[{]/, "", body)
       }
       while (match(line, guard)) {
         m = substr(line, RSTART, RLENGTH); sub(/[ \t;)]$/, "", m); k = split(m, P, " "); asked[P[k]] = 1
+        if (cur != "") { mk = 1; if (k == 3) pv[P[2]] = 1 }
         line = substr(line, 1, RSTART - 1) "@" substr(line, RSTART + RLENGTH)
       }
       if (match(line, call)) print FILENAME ":" FNR ": a builder is called outside fixture: " $0
+      if (cur == "") next
+      ends = ($0 == "}")
+      if (!ends) {
+        b = bare(body)
+        if (ondef && b ~ /[}][ \t]*$/) { ends = 1; sub(/[ \t]*;?[ \t]*[}][ \t]*$/, "", b); sub(/[ \t]*;?[ \t]*[}][ \t]*(#.*)?$/, "", body) }
+        t = body
+        while (match(t, /[A-Za-z_][A-Za-z_0-9]*="?[$]TMP\//)) { v = substr(t, RSTART, RLENGTH); sub(/=.*$/, "", v); pv[v] = 1; t = substr(t, RSTART + RLENGTH) }
+        if (b ~ /(^|[ \t;&|(])(mkdir|git init)[ \t]/) mk = 1
+        sub(/^[ \t]+/, "", b); sub(/[ \t]+$/, "", b)
+        if (cur in row) {
+          if (!grp && substr(b, 1, 1) == "(") grp = 1
+          if (grp) {
+            if (b ~ /(^|[ \t;&|(])(for|while|until|if|case)[ \t]/ || b ~ /[{][ \t]/) print FILENAME ":" FNR ": " cur " holds a loop, a branch or a group inside a ( ) list, where errexit does not see a failed step: " $0
+            if (b ~ /[)][ \t]*([0-9]*>[^ \t]*[ \t]*)*$/) grp = 0
+          } else {
+            t = b; k = gsub(/&&|[|][|]/, "", t)
+            if (k > 1 || (k == 1 && substr(b, 1, 2) != "[ " && b !~ /[|][|] true$/)) print FILENAME ":" FNR ": " cur " chains commands outside a ( ) list, where errexit does not see a failed step: " $0
+          }
+        }
+        if (b != "") last = body
+      }
+      if (ends) {
+        if (!(cur in row) && cur !~ /^fx_/ && mk && prints_path(last)) print FILENAME ":" at ": " cur " makes a directory and prints where, and has no row in fixture_builders"
+        cur = ""
+      }
     }
     END {
       for (i = 1; i <= n; i++) {
@@ -18316,8 +18381,9 @@ out=$(fx_try 485h 'fixture_at fx_at_good "$TMP/fx-485-at-good"')
 [ -z "$bad" ] && report "fixture: a case gets an existing directory under \$TMP, or the suite stops" ok \
   || report "fixture: a case gets an existing directory under \$TMP, or the suite stops" no "$bad"
 
-# 486. #381 AC6 — no builder is called outside `fixture` in the suite's own text, and the check
-#      that says so finds each such call, each *_repo with no row, and a text that holds no builder.
+# 486. #381 AC6 — no builder is called outside `fixture` in the suite's own text, none is without a
+#      row, and none holds a list errexit does not see into; and the check that says so finds each
+#      such call, builder and list, passes the forms beside them, and fails a text with no builder.
 bad=""
 out=$( IFS='
 '; set -f; fixture_lint $SUITE_FILES )
@@ -18325,11 +18391,20 @@ out=$( IFS='
 fx_o='$''('; fx_h='<''<'   # spelled apart, so that this case's own text holds neither a call nor a heredoc
 printf '%s\n' "r=${fx_o}make_repo a 0)" '  uw_repo b' 'new_kind_repo() { :; }' 'fixture r make_repo c 0' \
   "# r=${fx_o}make_repo d 0)" "cat ${fx_h}EOF" "r=${fx_o}make_repo e 0)" 'EOF' "if x; then r=${fx_o}leak_repo f); fi" > "$TMP/fx-486.sh"
+# Lines 10 to 21, a row's builder and its lists; 22 to 32, functions with no row.
+printf '%s\n' 'uw_repo() {' '  r="$TMP/$1"; mkdir -p "$r/a" && cp x "$r/a/"' '  [ -n "$2" ] && echo y >> "$r/f"' \
+  '  ( cd "$r" && git init -q -b main ) >/dev/null 2>&1' '  ( cd "$r" && for f in a b; do cp "$f" x; done )' \
+  '  mkdir -p "$r/b" 2>/dev/null || true' '  echo "a && b" > "$r/g"  # a note, not a list: a && b' \
+  '  echo "say \"a && b\" twice" > "$r/h"' '  printf "%s\n" "one line' '  && another" > "$r/i"' '  echo "$r"' '}' \
+  'other_kind() {' '  d="$TMP/o-$1"; mkdir -p "$d"' "  printf '%s' \"\$d\"" '}' \
+  'says_status() { mkdir -p "$TMP/s"; out=0; echo "$out"; }' 'one_line_kind() { mkdir -p "$TMP/k"; echo "$TMP/k"; }' \
+  'fx_double() { mkdir -p "$TMP/x"; echo "$TMP/x"; }' 'asks_kind() {' '  fixture ak make_repo g 0' '  echo "$ak"' '}' >> "$TMP/fx-486.sh"
 out=$(fixture_lint "$TMP/fx-486.sh")
-for fx_n in 1 2 3 9; do
-  case "$out" in *"fx-486.sh:$fx_n: "*) ;; *) bad="$bad[line-$fx_n-not-found] " ;; esac
+for fx_n in '1: ' '2: ' '3: ' '9: ' '11: uw_repo chains' '14: uw_repo holds a loop' '22: other_kind makes a directory' \
+    '27: one_line_kind makes a directory' '29: asks_kind makes a directory'; do
+  case "$out" in *"fx-486.sh:$fx_n"*) ;; *) bad="$bad[line-$fx_n-not-found] " ;; esac
 done
-for fx_n in 4 5 7; do
+for fx_n in 4 5 7 10 12 13 15 16 17 18 19 20 21 23 24 25 26 28 30 31 32; do
   case "$out" in *"fx-486.sh:$fx_n: "*) bad="$bad[line-$fx_n-found] " ;; esac
 done
 case "$out" in *"names make_repo, which these files do not define"*) ;; *) bad="$bad[undefined-row-not-found] " ;; esac
