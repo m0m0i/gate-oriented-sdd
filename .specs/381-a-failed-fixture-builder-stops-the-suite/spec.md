@@ -66,6 +66,13 @@ Asked on 2026-12-07, answered by the maintainer on 2026-12-15 with the recommend
   - "a call outside `fixture` is added to the suite", "a `*_repo` builder is added with no row", "a row is removed from `fixture_builders`", "the check reads no file": 486 red, each.
   - "cases 11 to 13 share a fixture name again": the suite stops at the second, `make_repo` at status 128, on a whole run under each shell.
   - Unpinned: the mark read before the count line. A stop inside a `$(…)` after the last result of a run ends that run 1 only through it, and a case cannot observe the suite's own last line; #382 owns that line.
+- Review, 2026-12-15: CLEAN at `9a949fd`, 0 BLOCKER and 0 HIGH. Four MEDIUM, recorded here and not fixed after the receipt. Each is a place where a sentence above says more than the code does, and whether they are fixed on this branch before the pull request or in an issue of their own is the maintainer's call.
+  - Three more functions make a directory under `$TMP` and print it: `lib_elsewhere` (2 calls), and `lk_shim` and `lk_unwritable` (8 call lines), the last two as `PATH` stand-ins. The table holds 43 builders and there are at least 46 by what a builder does; "every call goes through it" holds for the 43.
+  - Under `set -e` a failed command that is not the last of an AND-OR list does not end the builder: `[ -f … ] && cp … && chmod …` in `cascade_repo`, and `grep -v … > new && mv new old` in `nomode_tree`. "Every step by construction" is every step outside such a list.
+  - Case 486's check sees a call after `$(`, a line start, `;`, `then`, `else`, `do`, `&&`, `||` and `{`. It does not see one after `(`, a backtick, `if`, `while`, `!`, a `case` arm, `|` or an assignment prefix, and its own text exercises two of the nine.
+  - The check's exit status is dropped, so an `awk` that could not open a file would print nothing and pass the first half. Unreachable while the one file named is the running script; it is the line #383 changes.
+  - LOW, for #382: `fixture_stopped` exits without a line, and `note_skip` can print one `skip` line between a stop in a substitution and the next result.
+  - Not reproduced by the reviewer, whose allow-list has neither form: the `dash` runs and the mutations.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
