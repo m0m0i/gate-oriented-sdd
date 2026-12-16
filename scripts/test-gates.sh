@@ -15,6 +15,8 @@
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# The files that hold this suite's text, one to a line, for the case that reads it (#381).
+SUITE_FILES="$ROOT/scripts/test-gates.sh"
 
 # Every place the shipped checks look for gate-lib.sh is a variable a case sets on purpose, and
 # none is inherited. Run from a Claude Code session with the plugin installed, the Bash tool
@@ -32,6 +34,44 @@ unset GATE_SDD_HOOKS GATE_SDD_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT CLAUDE_ENV_FILE CLA
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# The suite stands in a directory of its own, so that a command given an empty path runs there
+# and not in the checkout it was started from (#381).
+mkdir "$TMP/.suite-cwd" && cd "$TMP/.suite-cwd" || exit 1
+
+# A case gets its fixture through `fixture`, or the suite stops (#381). A builder says where its
+# fixture is, and a path nobody checked may be empty, which `cd` accepts. `fixture` keeps the
+# builder's status, takes only an existing directory under $TMP, and assigns after both.
+# The builder runs under `set -e` in a subshell of its own, so a failed step of its setup is its
+# status, and no builder has to chain its steps by hand.
+# `fixture_abort` is the one way out: one line on stderr, a mark, exit 1. The mark is for a stop
+# inside a `$(…)` or a `( … )`, where `exit` ends that shell alone: the suite reads it before it
+# asks for another fixture, before it reports another result, and before its count.
+FIXTURE_STOP="$TMP/.fixture-stop"
+fixture_abort() { # fixture_abort <builder> <reason>
+  [ -e "$FIXTURE_STOP" ] || printf 'test-gates: fixture builder %s failed: %s. The suite stops here.\n' "$1" "$2" >&2
+  { echo "$1" >> "$FIXTURE_STOP"; } 2>/dev/null
+  exit 1
+}
+fixture_stopped() { [ ! -e "$FIXTURE_STOP" ] || exit 1; }
+fixture() { # fixture <variable> <builder> [<argument>...] — for a builder that prints where it built
+  fixture_stopped
+  _fx_v=$1; _fx_b=$2; shift 2
+  case $_fx_v in ''|[!A-Za-z_]*|*[!A-Za-z_0-9]*) fixture_abort "$_fx_b" "[$_fx_v] is not a variable name" ;; esac
+  _fx_s=0; _fx_p=$(set -e; "$_fx_b" "$@") || _fx_s=$?
+  [ "$_fx_s" -eq 0 ] || fixture_abort "$_fx_b" "status $_fx_s"
+  case $_fx_p in "$TMP"/?*) ;; *) fixture_abort "$_fx_b" "it gave back [$_fx_p], which is not under \$TMP" ;; esac
+  [ -d "$_fx_p" ] || fixture_abort "$_fx_b" "it gave back [$_fx_p], which is not a directory"
+  eval "$_fx_v=\$_fx_p"
+}
+fixture_at() { # fixture_at <builder> <directory> [<argument>...] — for a builder that is told where to build
+  fixture_stopped
+  _fx_b=$1; shift
+  case $1 in "$TMP"/?*) ;; *) fixture_abort "$_fx_b" "it was told to build at [$1], which is not under \$TMP" ;; esac
+  ( set -e; "$_fx_b" "$@" ); _fx_s=$?
+  [ "$_fx_s" -eq 0 ] || fixture_abort "$_fx_b" "status $_fx_s"
+  [ -d "$1" ] || fixture_abort "$_fx_b" "it left [$1], which is not a directory"
+}
+
 # The paragraph every block ends with, after a blank line (#329; its section is "every block says
 # who it is for"). Stated here, not read from the library, so a rewording is a decision this file
 # records; the cases that compare a whole block expect it too.
@@ -39,6 +79,7 @@ ADR_PARA='This block is for the session doing the work. A reviewer that receives
 pass=0; fail=0
 
 report() { # report <name> <ok|no> <detail>
+  fixture_stopped
   if [ "$2" = ok ]; then pass=$((pass+1)); printf '  ok   %s\n' "$1"
   else fail=$((fail+1)); printf '  FAIL %s — %s\n' "$1" "$3" >&2; fi
 }
@@ -128,12 +169,12 @@ EOF
 run_gate() { ( cd "$1" && sh hooks/review-gate.sh 2>"$TMP/err" ; echo "exit=$?" ) }
 
 # 1. Tasks still open -> silent (mid-implementation)
-r=$(make_repo open 1); out=$(run_gate "$r")
+fixture r make_repo open 1; out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "open tasks stay silent" ok ;;
                         *) report "open tasks stay silent" no "$out" ;; esac
 
 # 2. All ticked, no receipt -> blocks, on BOTH channels
-r=$(make_repo noreceipt 0); out=$(run_gate "$r"); err=$(cat "$TMP/err")
+fixture r make_repo noreceipt 0; out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *receipt*) c3=ok ;; *) c3=no ;; esac
@@ -146,14 +187,14 @@ case "$out" in *"exit=2"*) report "unticked acceptance criteria are ignored" ok 
                         *) report "unticked acceptance criteria are ignored" no "gate went silent" ;; esac
 
 # 4. BLOCKED receipt -> blocks
-r=$(make_repo blocked 0)
+fixture r make_repo blocked 0
 printf 'reviewed_sha=%s\nverdict=BLOCKED\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 out=$(run_gate "$r")
 case "$out" in *"exit=2"*) report "BLOCKED verdict blocks" ok ;;
                         *) report "BLOCKED verdict blocks" no "$out" ;; esac
 
 # 5. CLEAN receipt at HEAD -> silent
-r=$(make_repo clean 0)
+fixture r make_repo clean 0
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "CLEAN receipt at HEAD passes" ok ;;
@@ -161,7 +202,7 @@ case "$out" in *"exit=0"*) report "CLEAN receipt at HEAD passes" ok ;;
 
 # 6. Docs-only commit after review -> still silent (worklog and Status flips land
 #    after the reviewer runs; re-triggering there would fire on a correct flow)
-r=$(make_repo docsonly 0)
+fixture r make_repo docsonly 0
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo note > NOTES.md && git add -A && git commit -qm docs ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -169,7 +210,7 @@ case "$out" in *"exit=0"*) report "docs-only commit after review passes" ok ;;
                         *) report "docs-only commit after review passes" no "$out" ;; esac
 
 # 7. Source commit after review -> blocks as stale
-r=$(make_repo stale 0)
+fixture r make_repo stale 0
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo three >> src/main.txt && git commit -qam more ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -177,7 +218,7 @@ case "$out" in *"exit=2"*) report "source commit after review blocks as stale" o
                         *) report "source commit after review blocks as stale" no "$out" ;; esac
 
 # 8. Merged branch -> silent (else every historical branch trips on install)
-r=$(make_repo merged 0)
+fixture r make_repo merged 0
 ( cd "$r" && git checkout -q main && git merge -q 9-feature && git checkout -q 9-feature \
   && git update-ref refs/remotes/origin/main refs/heads/main ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -191,13 +232,13 @@ case "$out" in *"exit=0"*) report "merged branch stays silent" ok ;;
 # invisible from another branch, which is the bug rather than the contract. What the case is
 # for survives unchanged — a branch with no spec of its own is not gated on its own account —
 # and cases 76-83 below assert the part that was wrong. See the spec's AC8 for the exception.
-r=$(make_repo nospec 1); ( cd "$r" && git checkout -q -b unrelated ) >/dev/null 2>&1
+fixture r make_repo nospec 1; ( cd "$r" && git checkout -q -b unrelated ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "non-spec branch stays silent" ok ;;
                         *) report "non-spec branch stays silent" no "$out" ;; esac
 
 # 10. Spec on a branch with no issue number -> blocks ("no issue, no spec")
-r=$(make_repo noissue 0)
+fixture r make_repo noissue 0
 ( cd "$r" && git checkout -q -b add-retries && mv .specs/9-feature .specs/add-retries ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out$err" in *"exit=2"*"No issue, no spec"*) report "spec without an issue number blocks" ok ;;
@@ -208,7 +249,7 @@ case "$out$err" in *"exit=2"*"No issue, no spec"*) report "spec without an issue
 # This is the exact state `spec` step 3 prescribes: draft Requirements, stop, run clarify.
 # Zero UNTICKED boxes used to read as "implementation finished", so a spec nobody had started
 # blocked the turn — and said every task was ticked when the spec had none. See #8.
-r=$(make_repo drafting 0)
+fixture r make_repo drafting 0
 cat > "$r/.specs/9-feature/spec.md" <<'SPEC'
 # Spec: feature
 - Slug: 9-feature   Status: draft
@@ -227,7 +268,7 @@ case "$out" in *"exit=0"*) report "spec with no tasks authored stays silent" ok 
 # 12. No Tasks section at all -> silent. Same reasoning as 11, different shape: a spec can be
 # mid-authoring with the heading not yet written, and the awk extractor yields nothing at all
 # rather than a section with no boxes. Both must reach the same verdict.
-r=$(make_repo nosection 0)
+fixture r make_repo nosection 0
 cat > "$r/.specs/9-feature/spec.md" <<'SPEC'
 # Spec: feature
 - Slug: 9-feature   Status: draft
@@ -244,7 +285,7 @@ case "$out" in *"exit=0"*) report "spec with no Tasks section stays silent" ok ;
 # boundary the fix must not have moved: "all done" and "none written" now differ, and only
 # the second is silent. Without this case, gate_total_tasks could return 0 unconditionally
 # and every case above would still pass.
-r=$(make_repo allticked 0)
+fixture r make_repo allticked 0
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out$err" in *"exit=2"*"no reviewer receipt exists"*) report "all tasks ticked still blocks" ok ;;
                  *) report "all tasks ticked still blocks" no "$out" ;; esac
@@ -255,7 +296,7 @@ case "$out$err" in *"exit=2"*"no reviewer receipt exists"*) report "all tasks ti
 # "nothing authored, stay silent". That is the right reading for an empty section and the
 # wrong one for an unreadable file: the gate would exit 0 exactly when it could not do its
 # job. Fail closed instead.
-r=$(make_repo unreadable 0)
+fixture r make_repo unreadable 0
 chmod 000 "$r/.specs/9-feature/spec.md"
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 chmod 644 "$r/.specs/9-feature/spec.md"
@@ -267,9 +308,11 @@ case "$out$err" in *"exit=2"*"cannot be read"*) report "unreadable spec blocks r
 #    nothing, and a bare value was expanded by the shell against the repo root, which in
 #    a src/ layout also matches nothing. A gate that silently stops checking is worse
 #    than one that was never installed, so all three spellings are pinned.
+# Each spelling has a fixture of its own: two of the three differ only in their quotes (#381).
+globs_n=0
 for spelling in "'*.txt'" '*.txt' ':(glob)**/*.txt'; do
-  name=$(printf '%s' "$spelling" | tr -d ' ')
-  r=$(make_repo "globs$(echo "$name" | tr -cd 'a-z')" 0 "$spelling")
+  globs_n=$((globs_n + 1))
+  fixture r make_repo "globs$globs_n" 0 "$spelling"
   printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
   ( cd "$r" && echo four >> src/main.txt && git commit -qam more ) >/dev/null 2>&1
   out=$(run_gate "$r")
@@ -279,7 +322,7 @@ done
 
 # 14. And it must still stay silent when nothing reviewable moved, or the fix above has
 #     simply turned the gate into one that always fires.
-r=$(make_repo globsquiet 0)
+fixture r make_repo globsquiet 0
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo note > NOTES.md && git add -A && git commit -qm docs ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -331,7 +374,7 @@ park_spec_on() { ( cd "$1" && git checkout -q -b "$2" "$3" && mkdir -p ".specs/$
 
 # 76. THE BUG. Finished, unreviewed work on a parked branch blocks from a branch with no spec
 #     — on both channels, naming the branch, and saying that moving HEAD does not clear it.
-r=$(make_repo parked 1); park_spec "$r" 12-parked 0
+fixture r make_repo parked 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err"); basesha=$( cd "$r" && git rev-parse main )
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -346,7 +389,7 @@ case "$err" in *"$basesha"*) c4=no ;; *) c4=ok ;; esac
 
 # 77. A detached HEAD is not an exit either. `git checkout <sha>` leaves no branch name for
 #     the branch-scoped question to be asked about, which is the same hole one step quieter.
-r=$(make_repo detached 1); park_spec "$r" 12-parked 0
+fixture r make_repo detached 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git checkout -q "$(git rev-parse HEAD)" ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=2"*) report "parked unreviewed work blocks from a detached HEAD" ok ;;
@@ -356,7 +399,7 @@ case "$out" in *"exit=2"*) report "parked unreviewed work blocks from a detached
 #      branch with no commit yet, and the gate used to ask `rev-parse` for HEAD's name, which
 #      answers by resolving a commit: it exited 128, and the line in front of both checks passed.
 #      The scan has to run from here as from anywhere, and say what it says from a born branch.
-r=$(make_repo unborn 1); park_spec "$r" 12-parked 0
+fixture r make_repo unborn 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git checkout -q --orphan scratch ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -381,7 +424,7 @@ exit=0") report "a fresh git init with no commits stays silent" ok ;;
 # 173. #228 — the unborn branch's own working tree counts, as any branch's does: #26 counts a spec
 #      that is not committed yet, and an unborn branch is a branch with nothing committed. Finished
 #      and unreviewed there is the same block, worded the same way, as on a born branch.
-r=$(make_repo unbornown 1)
+fixture r make_repo unbornown 1
 ( cd "$r" && git checkout -q main && git checkout -q --orphan 13-unborn && mkdir -p .specs/13-unborn \
   && printf '# Spec: unborn\n- Slug: 13-unborn   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' \
        > .specs/13-unborn/spec.md ) >/dev/null 2>&1
@@ -396,7 +439,7 @@ case "$err" in *"every task in .specs/13-unborn/spec.md is ticked, but no review
 #      either check. A garbage line in `packed-refs` produces it with no file mode involved, so the
 #      case needs no root skip. The fixture is one the gate is silent on when healthy — its only
 #      spec has a task open — so a block here is the new arm and nothing else.
-r=$(make_repo badrefs 1)
+fixture r make_repo badrefs 1
 ( cd "$r" && git pack-refs --all && printf 'garbage\n' >> .git/packed-refs ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -410,7 +453,7 @@ case "$err" in *"which branch HEAD is on"*) c3=ok ;; *) c3=no ;; esac
 #      staleness diff, which has no tip to compare a CLEAN receipt naming `main`'s commit against
 #      and reports `uncompared=` (#232); the gate names the cause, a branch with no commits. Red
 #      against case 173's fix alone, and under "the unborn check accepts only the empty state".
-r=$(make_repo unbornrcpt 1)
+fixture r make_repo unbornrcpt 1
 ( cd "$r" && git checkout -q main && mainsha=$(git rev-parse HEAD) \
   && git checkout -q --orphan 13-unborn && mkdir -p .specs/13-unborn \
   && printf '# Spec: unborn\n- Slug: 13-unborn   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' \
@@ -434,7 +477,7 @@ case "$err2" in *"has no commits yet"*) c5=ok ;; *) c5=no ;; esac
 #      unambiguous, so the scan's short form for a tag-shadowed branch was `heads/12-parked`, and
 #      that string was used as the slug: `.specs/heads/12-parked/spec.md` exists nowhere, and the
 #      gate printed `{}`. One ordinary command, no damage. The branch is named by its own name.
-r=$(make_repo tagshadow 1); park_spec "$r" 12-parked 0
+fixture r make_repo tagshadow 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git tag 12-parked 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -448,7 +491,7 @@ case "$err" in *"heads/12-parked"*) c4=no ;; *) c4=ok ;; esac
 #      same way, so the current-branch check looked for `.specs/heads/12-parked/` in both trees,
 #      found neither, and returned; the scan then skipped `heads/12-parked` by name. The block is
 #      the one an unshadowed branch gets in this state, worded the same way.
-r=$(make_repo tagshadowon 1); park_spec "$r" 12-parked 0
+fixture r make_repo tagshadowon 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git tag 12-parked 12-parked && git checkout -q 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -460,7 +503,7 @@ case "$err" in *"every task in .specs/12-parked/spec.md is ticked, but no review
 #      ambiguous, so a branch named `origin` shortened to `heads/origin` in the scan. #228's review
 #      measured this standing on the branch, where it blocks, and called it no fail-open; scanned
 #      from `main` it was one.
-r=$(make_repo originbranch 1); park_spec "$r" origin 0
+fixture r make_repo originbranch 1; park_spec "$r" origin 0
 ( cd "$r" && git checkout -q main && git update-ref refs/remotes/origin/main main \
   && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -472,7 +515,7 @@ case "$err" in *"  origin — every task is ticked and no reviewer receipt exist
 # 179. #233 — pin, green before the fix and after: a slashed spec branch keeps its slug byte for
 #      byte. `refs/heads/` is stripped once, from the front, so the rest of the name — slash and
 #      all — is the directory under `.specs/`, from both sides.
-r=$(make_repo slashed 1); park_spec "$r" 12-feat/sub 0
+fixture r make_repo slashed 1; park_spec "$r" 12-feat/sub 0
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -486,7 +529,7 @@ case "$err" in *"every task in .specs/12-feat/sub/spec.md is ticked, but no revi
 
 # 180. #233 — pin, green before the fix and after: in a linked worktree HEAD is that worktree's own,
 #      so the branch it names is the one checked out there, not the main checkout's.
-r=$(make_repo linked 1); park_spec "$r" 12-parked 0
+fixture r make_repo linked 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git worktree add -q "$TMP/linked-wt" 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$TMP/linked-wt"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -497,7 +540,7 @@ case "$err" in *"every task in .specs/12-parked/spec.md is ticked, but no review
 # 181. #233 — the base, asked by bare name, is a short name too, and git resolves a bare name to a
 #      tag before a branch. A tag `main` at an unreviewed tip made that tip the base, so the scan
 #      read the branch as shipped and skipped it. The base is asked for by full refname now.
-r=$(make_repo tagbase 1); park_spec "$r" 12-parked 0
+fixture r make_repo tagbase 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git tag main 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -507,7 +550,7 @@ case "$err" in *"  12-parked — every task is ticked and no reviewer receipt ex
 
 # 182. #233 — the same with a remote, where the first candidate is `origin/HEAD`: a tag of that name
 #      shadows the remote-tracking symref.
-r=$(make_repo tagoriginhead 1); park_spec "$r" 12-parked 0
+fixture r make_repo tagoriginhead 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git update-ref refs/remotes/origin/main main \
   && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main && git tag origin/HEAD 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -521,7 +564,7 @@ case "$err" in *"  12-parked — every task is ticked and no reviewer receipt ex
 #      `refs/heads/main` resolves a tag literally named `refs/heads/main` — measured. The base is
 #      therefore asked whether that exact ref exists first, so here it is empty and the scan names
 #      the branch under the no-base note, rather than reading the tag's tip as shipped.
-r=$(make_repo tagfullname 1); park_spec "$r" 12-parked 0
+fixture r make_repo tagfullname 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git branch -m main trunk && git tag refs/heads/main 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -536,7 +579,7 @@ case "$err" in *"no resolvable default branch"*) c3=ok ;; *) c3=no ;; esac
 #      which has no `origin/main` or `origin/master` behind it, and local `main` has merged the
 #      unreviewed branch: if `show-ref --verify` stopped following the symref, the base would fall
 #      through to `main` and the branch would read as shipped. Review round 1's LOW.
-r=$(make_repo symrefbase 1); park_spec "$r" 12-parked 0
+fixture r make_repo symrefbase 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git update-ref refs/remotes/origin/trunk main \
   && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk && git merge -q 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -592,7 +635,7 @@ fi
 #      called; where it is called, the missing function's 127 is not the 1 the fallback returns
 #      on, so the gate would go on to block with `command not found` on the stderr it hands over.
 for fn in gate_head_branch gate_ref_commit gate_tree_names; do
-  r=$(make_repo "skew-$fn" 1)
+  fixture r make_repo "skew-$fn" 1
   python3 - "$r" "$fn" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "hooks", "gate-lib.sh")
@@ -613,14 +656,14 @@ done
 #     this, `git checkout -b` onto a directory holding a task-less spec is a second one-command
 #     bypass: the current branch's own checks return early at "no tasks authored" and the
 #     repository-wide question is never reached.
-r=$(make_repo ownspec 1); park_spec "$r" 12-parked 0
+fixture r make_repo ownspec 1; park_spec "$r" 12-parked 0
 out=$(run_gate "$r")
 case "$out" in *"exit=2"*) report "an unfinished spec of your own does not hide another branch" ok ;;
                         *) report "an unfinished spec of your own does not hide another branch" no "$out" ;; esac
 
 # 79. Nor does standing on a MERGED branch, which returns early for a reason that says nothing
 #     about the rest of the repository.
-r=$(make_repo mergedstand 1); park_spec "$r" 12-parked 0
+fixture r make_repo mergedstand 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git merge -q 9-feature \
   && git update-ref refs/remotes/origin/main refs/heads/main && git checkout -q 9-feature ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -631,7 +674,7 @@ case "$out" in *"exit=2"*) report "a merged current branch does not hide another
 #     branch still being implemented is NOT finished work, so it is silent. This is the state
 #     the baseline round trip to main runs in (#26's comment), for both the author and the
 #     reviewer, and blocking it would be the false block that gets the gate switched off.
-r=$(make_repo parkedopen 1); park_spec "$r" 12-parked 1
+fixture r make_repo parkedopen 1; park_spec "$r" 12-parked 1
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "a parked branch mid-implementation stays silent" ok ;;
@@ -639,7 +682,7 @@ case "$out" in *"exit=0"*) report "a parked branch mid-implementation stays sile
 
 # 81. A parked branch that WAS reviewed is silent — the receipt is what clears it, from
 #     anywhere. The receipt commit lands after the reviewed sha and must not read as stale.
-r=$(make_repo parkedclean 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r make_repo parkedclean 1; park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "a parked branch with a CLEAN receipt stays silent" ok ;;
@@ -647,7 +690,7 @@ case "$out" in *"exit=0"*) report "a parked branch with a CLEAN receipt stays si
 
 # 82. A merged parked branch is silent, for the same reason case 8 is: on install, every
 #     historical branch would otherwise trip a gate about work that shipped.
-r=$(make_repo parkedmerged 1); park_spec "$r" 12-parked 0
+fixture r make_repo parkedmerged 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git merge -q 12-parked \
   && git update-ref refs/remotes/origin/main refs/heads/main ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -658,7 +701,7 @@ case "$out" in *"exit=0"*) report "a merged parked branch stays silent" ok ;;
 #     is a shipped spec left behind by a sweep that has not run; a directory with no spec.md
 #     at all is real on this repository's own main today. Neither is unreviewed work, and a
 #     gate that blocked on either would be blocking on litter.
-r=$(make_repo debris 1); park_spec "$r" 12-parked 0
+fixture r make_repo debris 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git merge -q 12-parked \
   && git update-ref refs/remotes/origin/main refs/heads/main \
   && git branch -qD 12-parked && mkdir -p .specs/109-swept-away ) >/dev/null 2>&1
@@ -681,7 +724,7 @@ squash_merge() { ( cd "$1" && git checkout -q main && git merge --squash -q "$2"
 #      skip therefore needs evidence that the WORK reached the base, not that the commit did.
 #      Named by function rather than by line: this change moves both skip sites, so a line
 #      number written here is wrong by the time the commit that writes it lands.
-r=$(make_repo sqparkedmerged 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqparkedmerged 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "a squash-merged parked branch stays silent" ok ;;
@@ -690,7 +733,7 @@ case "$out" in *"exit=0"*) report "a squash-merged parked branch stays silent" o
 # 133. #182 AC1, the current branch — case 8's sibling. The same defect in
 #      check_current_branch, and the commoner case: you merge your own pull request and stay
 #      standing on the branch.
-r=$(make_repo sqmergedstand 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqmergedstand 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q 12-parked ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -713,7 +756,7 @@ case "$out" in *"exit=0"*) report "a squash-merged branch you are standing on st
 #      make_repo commits its spec on main at init, so every fixture satisfies the evidence half
 #      from its first commit, and a skip resting on evidence alone disarms the gate outright.
 #      The blast radius is the argument: step 1 is a filter, never a verdict.
-r=$(make_repo sqcarriedon 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqcarriedon 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q 12-parked && echo carried >> src/main.txt \
   && git commit -qam "work after the merge" ) >/dev/null 2>&1
@@ -739,7 +782,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #      under "drop the ancestry arm" this case stays green, because gate_work_reached_base
 #      answers the merge-commit shape too. Two arms cover it, so no one mutation removes the
 #      refusal. Case 138 is where ancestry is pinned on its own.
-r=$(make_repo noffmerged 1); park_spec "$r" 12-parked 0
+fixture r make_repo noffmerged 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git merge -q --no-ff -m "merge commit" 12-parked \
   && git update-ref refs/remotes/origin/main refs/heads/main ) >/dev/null 2>&1
 out=$(run_gate "$r"); mc=$( cd "$r" && git rev-list --count --merges HEAD )
@@ -762,7 +805,7 @@ case "$out$mc" in *"exit=0"*1*) report "a branch joined by a real merge commit s
 #      The base also moves on afterwards, at the same file the branch touched. That is what
 #      rules out comparing the branch against the base's tip: it is silent here, and it would
 #      go back to blocking the moment anyone touched src/main.txt again.
-r=$(make_repo sqarchived 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqarchived 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q main && mkdir -p .specs/_archive \
   && echo later >> src/main.txt && git commit -qam "later work on main, same file" \
@@ -784,7 +827,7 @@ case "$out" in *"exit=0"*) report "a swept spec still clears its branch, and a m
 #      case green, because the other still refuses — the anchor cannot resolve for a slug that
 #      is nowhere on the base. Removing both flips exactly this case and nothing else in the
 #      suite, since it is the only fixture whose source matches the base with its spec missing.
-r=$(make_repo sqspecmissing 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqspecmissing 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git checkout 12-parked -- src/main.txt \
   && git commit -qm "source only — the spec never reached the base" \
   && git update-ref refs/remotes/origin/main refs/heads/main ) >/dev/null 2>&1
@@ -804,7 +847,7 @@ case "$err" in *"12-parked"*) c2=ok ;; *) c2=no ;; esac
 #      arm" — `false ||` in place of the `git merge-base --is-ancestor` call at either site —
 #      which flips this case alone; case 135 stays green under the same mutation, which is how
 #      the two arms were shown to overlap everywhere except here.
-r=$(make_repo specdeleted 1); park_spec "$r" 12-parked 0
+fixture r make_repo specdeleted 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git merge -q 12-parked \
   && git rm -rq .specs/12-parked && git commit -qm "spec deleted outright, not archived" \
   && git update-ref refs/remotes/origin/main refs/heads/main ) >/dev/null 2>&1
@@ -826,7 +869,7 @@ case "$out" in *"exit=0"*) report "a merged branch whose spec was deleted is car
 #      So the branch here touches two files and carries on in the SECOND. It also asserts the
 #      gate's stderr carries no awk diagnostics: a gate that works while complaining is one
 #      nobody trusts, and the complaint is what says the list was cut.
-r=$(make_repo sqmultifile 1)
+fixture r make_repo sqmultifile 1
 ( cd "$r" && git checkout -q -b 12-parked main && mkdir -p .specs/12-parked \
   && printf '# Spec: parked\n- Slug: 12-parked   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/12-parked/spec.md \
   && echo a >> src/main.txt && echo b > src/other.txt \
@@ -861,7 +904,7 @@ case "$err" in *awk:*|*"newline in string"*) c3=no ;; *) c3=ok ;; esac
 #      the anchor commit's tree unreadable while the fork's is not, which no cheap fixture
 #      produces. Recorded rather than implied, because an over-claimed mutation record is the
 #      thing two earlier rounds of this same spec had to correct.
-r=$(make_repo sqbadglobs 1 "':(globs)**/*.txt'"); park_spec "$r" 12-parked 0
+fixture r make_repo sqbadglobs 1 "':(globs)**/*.txt'"; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q 12-parked && echo carried >> src/main.txt \
   && git commit -qam "work after the merge" ) >/dev/null 2>&1
@@ -886,7 +929,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #      `|| return 1` arms on `_wfork` replaced by `|| _wfork="$_wbase"` — which flips this case
 #      alone. It takes both arms: three guards defend this refusal and no single-line removal
 #      reaches it, which is why round 2's version of this case shipped with no record at all.
-r=$(make_repo sqshallow 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqshallow 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 sc="$TMP/sqshallow-clone"
 if git clone -q --depth 1 --no-single-branch "file://$r" "$sc" 2>/dev/null \
@@ -919,7 +962,7 @@ fi
 #      comment claims. RED-CAPABLE under the named mutation "net footprint":
 #      `git diff --name-only "$_wfork" "$_wtip"` in place of the `git log` form, which takes
 #      this case red on both call sites and leaves the rest of the suite green.
-r=$(make_repo sqreverted 1)
+fixture r make_repo sqreverted 1
 ( cd "$r" && git checkout -q -b 12-parked main && mkdir -p .specs/12-parked \
   && printf '# Spec: parked\n- Slug: 12-parked   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/12-parked/spec.md \
   && echo new > src/a.txt \
@@ -950,7 +993,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #      more, so the skip fires less — the fail-closed direction, which is why widening is the
 #      safe way to be wrong here. RED-CAPABLE under either half alone: drop the `git log` term
 #      and case 142 goes red, drop the `git diff` term and this one does.
-r=$(make_repo sqmergefixup 1)
+fixture r make_repo sqmergefixup 1
 ( cd "$r" && git checkout -q main && echo b0 > src/b.txt \
   && git add src/b.txt && git commit -qm "b exists on main" \
   && git checkout -q -b 12-parked main && mkdir -p .specs/12-parked \
@@ -988,7 +1031,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #      RED-CAPABLE under the named mutation "quote $_globs" — `"$_globs"` at the freshness
 #      check's `git diff`. The directive above that line names this case. Measured in the spec's
 #      mutation record, one line quoted at a time.
-r=$(make_repo multiglobstale 0 ':(glob)docs/*.md :(glob)src/*.txt')
+fixture r make_repo multiglobstale 0 ':(glob)docs/*.md :(glob)src/*.txt'
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo note > NOTES.md && git add NOTES.md && git commit -qm docs ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -1013,7 +1056,7 @@ case "$err" in *"src/main.txt"*) c3=ok ;; *) c3=no ;; esac
 #
 #      RED-CAPABLE under "quote $_wglobs" at the `_wnow` diff, and under quoting `_wlog` and
 #      `_wnet` together. Measured in the spec's mutation record.
-r=$(make_repo multiglobcarried 1 ':(glob)docs/*.md :(glob)src/*.txt'); park_spec "$r" 12-parked 0
+fixture r make_repo multiglobcarried 1 ':(glob)docs/*.md :(glob)src/*.txt'; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q 12-parked && echo note > NOTES.md && git add NOTES.md \
   && git commit -qm "docs after the merge" ) >/dev/null 2>&1
@@ -1037,7 +1080,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #
 #      RED-CAPABLE under "quote $_wglobs" at the `git log` footprint, alone. Also red under the
 #      anchor-diff quote, as every carry-on shape is. Measured in the spec's mutation record.
-r=$(make_repo multiglobreverted 1 ':(glob)docs/*.md :(glob)src/*.txt')
+fixture r make_repo multiglobreverted 1 ':(glob)docs/*.md :(glob)src/*.txt'
 ( cd "$r" && git checkout -q -b 12-parked main && mkdir -p .specs/12-parked \
   && printf '# Spec: parked\n- Slug: 12-parked   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/12-parked/spec.md \
   && echo new > src/a.txt \
@@ -1064,7 +1107,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #
 #      RED-CAPABLE under "quote $_wglobs" at the `git diff` footprint, alone. Also red under the
 #      anchor-diff quote. Measured in the spec's mutation record.
-r=$(make_repo multiglobfixup 1 ':(glob)docs/*.md :(glob)src/*.txt')
+fixture r make_repo multiglobfixup 1 ':(glob)docs/*.md :(glob)src/*.txt'
 ( cd "$r" && git checkout -q main && echo b0 > src/b.txt \
   && git add src/b.txt && git commit -qm "b exists on main" \
   && git checkout -q -b 12-parked main && mkdir -p .specs/12-parked \
@@ -1101,7 +1144,7 @@ case "$err" in *"12-parked"*) c3=ok ;; *) c3=no ;; esac
 #
 #      RED-CAPABLE under the named mutation "an absent spec reads as unreviewed": in
 #      gate_spec_review_state, `[ "$_rc" -eq 1 ] && return 0` returning `no-receipt` instead.
-r=$(make_repo scanroute 1)
+fixture r make_repo scanroute 1
 ( cd "$r" && git checkout -q -b unrelated 9-feature && echo more >> src/main.txt \
   && git commit -qam "work on a branch with no spec of its own" \
   && git checkout -q main ) >/dev/null 2>&1
@@ -1123,7 +1166,7 @@ case "$out$anc" in *"exit=0"*no) report "a spec-less branch is silent through th
 #      RED-CAPABLE under the named mutation "an absent working-tree spec is nothing to gate":
 #      in check_current_branch, restoring `[ -f "$spec" ] || return 0` in place of the fallback
 #      read. That is the code as it shipped before this change, and it exits 0 here.
-r=$(make_repo wtgone 0)
+fixture r make_repo wtgone 0
 ( cd "$r" && rm .specs/9-feature/spec.md ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 committed=$( cd "$r" && git cat-file -e "HEAD:.specs/9-feature/spec.md" 2>/dev/null && echo yes || echo no )
@@ -1165,7 +1208,7 @@ case "$err" in *"other than the one this turn is on"*) c6=no ;; *) c6=ok ;; esac
 #      `tree=HEAD` unconditionally in check_current_branch inverts both halves at once. Run
 #      rather than reasoned — the mutation takes both halves red, and seven other cases with
 #      them. #185 is that a reviewer cannot check this claim, so the author says which it is.
-r=$(make_repo wtopen 0)
+fixture r make_repo wtopen 0
 ( cd "$r" && sed 's/^- \[x\] T1/- [ ] T1/' .specs/9-feature/spec.md > "$TMP/s" \
   && cp "$TMP/s" .specs/9-feature/spec.md ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -1173,7 +1216,7 @@ committed=$( cd "$r" && git show "HEAD:.specs/9-feature/spec.md" | grep -c '^- \
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 [ "$committed" = 1 ] && c2=ok || c2=no
 
-r=$(make_repo wtticked 1)
+fixture r make_repo wtticked 1
 ( cd "$r" && sed 's/^- \[ \] T1/- [x] T1/' .specs/9-feature/spec.md > "$TMP/s" \
   && cp "$TMP/s" .specs/9-feature/spec.md ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1210,7 +1253,7 @@ case "$err" in *"working tree"*) c5=no ;; *) c5=ok ;; esac
 #      #191 was that helper, and the case is red-capable now. The mutations above were of the
 #      line `gate_tree_names` replaced. Under "a path the tree does not name is a 2" — the
 #      reader ending `[ -n "$_tn" ] || return 2` — both halves go red, with case 196's.
-r=$(make_repo nospecbranch 1)
+fixture r make_repo nospecbranch 1
 ( cd "$r" && git checkout -q -b 12-nospec 9-feature && echo more >> src/main.txt \
   && git commit -qam "work with no spec of its own" ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -1233,7 +1276,7 @@ case "$out" in *"exit=0"*) c2=ok ;; *) c2=no ;; esac
 #      RED-CAPABLE under the named mutation "the merged-work skip stops guarding": replacing
 #      its `return 0` with `:`, so the fallback answers for a branch that shipped. Run rather
 #      than reasoned — it takes this case red, and two others with it.
-r=$(make_repo sqwtgone 1); park_spec "$r" 12-parked 0
+fixture r make_repo sqwtgone 1; park_spec "$r" 12-parked 0
 squash_merge "$r" 12-parked
 ( cd "$r" && git checkout -q 12-parked && rm .specs/12-parked/spec.md ) >/dev/null 2>&1
 out=$(run_gate "$r")
@@ -1256,7 +1299,7 @@ case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 #      gate_spec_review_state, `_gate_read "" "$_dir/.review-receipt"` in place of
 #      `_gate_read "$_ref" ...`. It inverts both halves — the committed receipt stops being
 #      found, and the uncommitted one starts being honoured. Run, not reasoned.
-r=$(make_repo rcptcommitted 0)
+fixture r make_repo rcptcommitted 0
 ( cd "$r" && printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(git rev-parse HEAD)" \
      > .specs/9-feature/.review-receipt \
   && git add .specs/9-feature/.review-receipt && git commit -qm receipt \
@@ -1264,7 +1307,7 @@ r=$(make_repo rcptcommitted 0)
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 
-r=$(make_repo rcptworktree 0)
+fixture r make_repo rcptworktree 0
 ( cd "$r" && rm .specs/9-feature/spec.md \
   && printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(git rev-parse HEAD)" \
      > .specs/9-feature/.review-receipt ) >/dev/null 2>&1
@@ -1321,7 +1364,7 @@ unget_tree() {  # <repo> <branch>
 #      non-zero both when the tree does not name the path and when it names an object that is
 #      not here, and read both as "no spec": the gate printed `{}` over a finished, unreviewed
 #      branch. Case 76's fixture, with a tip whose tree names a spec nobody wrote.
-r=$(make_repo objgone 1); park_spec "$r" 12-parked 0
+fixture r make_repo objgone 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 unget_blob "$r" 12-parked .specs/12-parked/spec.md && c0=ok || c0=no
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1335,7 +1378,7 @@ case "$err" in *"  12-parked — its spec cannot be read"*"partial clone"*) c3=o
 #      nobody wrote. That blocks, so it is not a fail-open, but the remedy it names is to run a
 #      review that has already run. Case 81's fixture, with a tip whose tree names a receipt
 #      nobody wrote.
-r=$(make_repo rcptobjgone 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r make_repo rcptobjgone 1; park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 unget_blob "$r" 12-parked .specs/12-parked/.review-receipt && c0=ok || c0=no
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1355,7 +1398,7 @@ case "$err" in *"no reviewer receipt exists"*) c3=no ;; *) c3=ok ;; esac
 #      on `git rev-parse --verify -q "$1:$2"`, 0 and 1 passed through and anything else a 2.
 #      Run, not reasoned: it takes this case, case 198 and the tree half of case 199 red, and
 #      nothing else.
-r=$(make_repo treegone 1); park_spec "$r" 12-parked 0
+fixture r make_repo treegone 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 unget_tree "$r" 12-parked && c0=ok || c0=no
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1369,7 +1412,7 @@ case "$err" in *"  12-parked — its spec cannot be read"*) c2=ok ;; *) c2=no ;;
 #      spec and no blob behind the name. With the remote out of reach that fetch fails, and the
 #      gate read the failure as a branch with no spec. `origin` is re-pointed at a path that
 #      does not exist, which is offline as far as git can tell.
-r=$(make_repo blobless 1); park_spec "$r" 12-parked 0
+fixture r make_repo blobless 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git config uploadpack.allowFilter true ) >/dev/null 2>&1
 id=$( cd "$r" && git rev-parse "12-parked:.specs/12-parked/spec.md" )
 bc="$TMP/blobless-clone"
@@ -1438,7 +1481,7 @@ fi
 #      Both halves pin what case 146 said had no cheap fixture: the sentence the two unreadable
 #      states carry when the read came from the branch's own tree. It sends the person to the
 #      network or to the repository, and never to a permission.
-r=$(make_repo wtobjgone 1); park_spec "$r" 12-parked 0
+fixture r make_repo wtobjgone 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q 12-parked && rm .specs/12-parked/spec.md ) >/dev/null 2>&1
 unget_blob "$r" 12-parked .specs/12-parked/spec.md && c0=ok || c0=no
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1448,7 +1491,7 @@ case "$err" in *".specs/12-parked/spec.md cannot be read from this branch's own 
 case "$err" in *"not in your working tree"*) c4=ok ;; *) c4=no ;; esac
 case "$err" in *"permission"*|*"other than the one this turn is on"*) c5=no ;; *) c5=ok ;; esac
 
-r=$(make_repo wtrcptobjgone 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r make_repo wtrcptobjgone 1; park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q 12-parked \
   && rm .specs/12-parked/spec.md .specs/12-parked/.review-receipt ) >/dev/null 2>&1
 unget_blob "$r" 12-parked .specs/12-parked/.review-receipt && c6=ok || c6=no
@@ -1468,7 +1511,7 @@ case "$err" in *"permission"*) c9=no ;; *) c9=ok ;; esac
 #      fallback written `gate_tree_names HEAD "$spec" || return 0`, which is how the line it
 #      replaces was shaped. Run, not reasoned: it takes this case red and no other, case 197
 #      included, because a blob nobody wrote leaves the tree readable and the reader answers 0.
-r=$(make_repo wttreegone 1); park_spec "$r" 12-parked 0
+fixture r make_repo wttreegone 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q 12-parked && rm .specs/12-parked/spec.md ) >/dev/null 2>&1
 unget_tree "$r" 12-parked && c0=ok || c0=no
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1490,7 +1533,7 @@ spec_off_name() {  # <repo> <branch> <spec dir under .specs/>
 #      `.specs/feature/12-x/spec.md`, which exists nowhere, and the turn ended over finished work
 #      nobody reviewed. The block names the spec found and its receipt path, and the slug carries
 #      an issue number, so the branch's own name does not raise "No issue, no spec".
-r=$(make_repo offprefix 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo offprefix 1; spec_off_name "$r" feature/12-x 12-x
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
@@ -1501,7 +1544,7 @@ case "$err" in *"No issue, no spec"*) c4=no ;; *) c4=ok ;; esac
 
 # 352. #316 AC1 — the second shape, a typo in the branch name. No prefix rule can find this one,
 #      which is why the readers derive the spec from the diff rather than from a cleaned-up name.
-r=$(make_repo offtypo 1); spec_off_name "$r" 12-xx 12-x
+fixture r make_repo offtypo 1; spec_off_name "$r" 12-xx 12-x
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"every task in .specs/12-x/spec.md is ticked, but no reviewer receipt exists"*) c2=ok ;; *) c2=no ;; esac
@@ -1512,7 +1555,7 @@ case "$err" in *"every task in .specs/12-x/spec.md is ticked, but no reviewer re
 #      is named for the slug, and `archive`'s `git mv` took the spec out from under the name match;
 #      `skills/archive/SKILL.md` described the silence that followed as how the gate works. Against
 #      the merge base the spec was never anywhere else, so the move is an add at `_archive/`.
-r=$(make_repo offarchived 1); spec_off_name "$r" 12-x 12-x
+fixture r make_repo offarchived 1; spec_off_name "$r" 12-x 12-x
 ( cd "$r" && mkdir -p .specs/_archive && git mv .specs/12-x .specs/_archive/12-x \
   && git commit -qm "archived on its own branch" ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1524,7 +1567,7 @@ case "$err" in *"every task in .specs/_archive/12-x/spec.md is ticked, but no re
 # 354. #316 AC1 — a spec only in the working tree, which #26 counts: untracked, and then staged.
 #      The two are different lists to git (`ls-files --others`, and a diff against the working
 #      tree), so each half pins one of them.
-r=$(make_repo offwtonly 1)
+fixture r make_repo offwtonly 1
 ( cd "$r" && git checkout -q -b feature/12-x main && echo work >> src/main.txt && git commit -qam work \
   && mkdir -p .specs/12-x \
   && printf '# Spec: wt\n- Slug: 12-x   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/12-x/spec.md ) >/dev/null 2>&1
@@ -1543,7 +1586,7 @@ case "$err" in *"every task in .specs/12-x/spec.md is ticked, but no reviewer re
 #      `.specs` tree is removed from the object store, so the diff against it exits non-zero while
 #      everything the name match reads is intact; the only other branch is gone, so nothing else in
 #      this repository blocks. Before #316 the name match found nothing and the gate passed.
-r=$(make_repo offlistfail 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo offlistfail 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git branch -qD 9-feature && t=$(git rev-parse main:.specs) \
   && rm -f ".git/objects/$(printf '%s' "$t" | cut -c1-2)/$(printf '%s' "$t" | cut -c3-)" \
   && ! git cat-file -e "$t" ) >/dev/null 2>&1 && c0=ok || c0=no
@@ -1557,7 +1600,7 @@ case "$err" in *"git could not list the specs this branch adds"*) c3=ok ;; *) c3
 # 356. #316 AC7 — "No issue, no spec" judges the spec's slug, not the branch's name. A branch with an
 #      issue number carrying a spec directory without one is unplanned work, and the check used to
 #      look at the branch, find the number, and never see the directory.
-r=$(make_repo offnoissue 1)
+fixture r make_repo offnoissue 1
 ( cd "$r" && git checkout -q -b 12-x main && echo work >> src/main.txt && git commit -qam work \
   && mkdir -p .specs/add-retries \
   && printf '# Spec: no issue\n- Slug: add-retries   Status: draft\n\n## 3. Tasks (TDD-ordered)\n- [ ] T1: todo\n' > .specs/add-retries/spec.md ) >/dev/null 2>&1
@@ -1573,7 +1616,7 @@ case "$err" in *"No issue, no spec"*".specs/add-retries/spec.md"*"'add-retries'"
 #      reading. The moved spec is finished with a receipt that reads stale here, and the branch
 #      changes source too, so the shipped skip cannot be what keeps it silent: a reader that
 #      counted the rename as an add would block on it.
-r=$(make_repo offsweep 1)
+fixture r make_repo offsweep 1
 ( cd "$r" && git checkout -q main && sed -i.bak 's/- \[ \] T1/- [x] T1/' .specs/9-feature/spec.md \
   && rm .specs/9-feature/spec.md.bak && git commit -qam "finish 9" \
   && printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(git rev-parse HEAD)" > .specs/9-feature/.review-receipt \
@@ -1589,7 +1632,7 @@ case "$out" in *"exit=0"*) report "a branch that moves a spec the base carries c
 # 358. #316 — a branch with no merge base at all, an orphan with commits of its own. `git merge-base`
 #      exits 1 having printed nothing, which is not a failure: the adds are read against the empty
 #      tree, so the spec is found and judged rather than reported as a listing git could not make.
-r=$(make_repo offorphan 1)
+fixture r make_repo offorphan 1
 ( cd "$r" && git checkout -q --orphan pages && git rm -rqf --cached . && rm -rf .specs src \
   && mkdir -p .specs/12-x src && echo page > src/page.txt \
   && printf '# Spec: orphan\n- Slug: 12-x   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/12-x/spec.md \
@@ -1604,7 +1647,7 @@ case "$err" in *"could not list"*) c3=no ;; *) c3=ok ;; esac
 # 359. #316 AC2 — case 351's branch, named from another one. The scan read `.specs/<branch>` from
 #      each branch's tree, so `feature/12-x` was a branch with no spec from everywhere. The line
 #      names the branch and the spec found, since the two no longer share a name.
-r=$(make_repo scanprefix 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo scanprefix 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -1613,7 +1656,7 @@ case "$err" in *"  feature/12-x — .specs/12-x/spec.md: every task is ticked an
   || report "a finished spec on a prefixed branch is named from another branch" no "exit=$c1 names-branch-and-spec=$c2 ($out)"
 
 # 360. #316 AC2 and Q2 — two specs on one branch, each judged on its own, and each named.
-r=$(make_repo scantwo 1); spec_off_name "$r" feature/both 12-x
+fixture r make_repo scantwo 1; spec_off_name "$r" feature/both 12-x
 ( cd "$r" && mkdir -p .specs/13-y \
   && printf '# Spec: second\n- Slug: 13-y   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [x] T1: done\n' > .specs/13-y/spec.md \
   && git add .specs && git commit -qm "a second spec" && git checkout -q main ) >/dev/null 2>&1
@@ -1628,7 +1671,7 @@ case "$err" in *"  feature/both — .specs/13-y/spec.md: every task is ticked"*)
 #      silent before #316 only because nothing found its spec; once the scan finds it, the skip has
 #      to ask the base for `12-x` rather than for `feature/12-x`, or the branch stays in the scan
 #      forever, which is #182's permanent block back for every branch not named for its slug.
-r=$(make_repo scansquashed 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo scansquashed 1; spec_off_name "$r" feature/12-x 12-x
 squash_merge "$r" feature/12-x
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "a squash-merged prefixed branch is skipped as shipped" ok ;;
@@ -1637,7 +1680,7 @@ case "$out" in *"exit=0"*) report "a squash-merged prefixed branch is skipped as
 # 362. #316 AC5, with case 134's fail-open — the skip by slug must not open what case 134 closed.
 #      Squash-merge `feature/12-x` and carry on committing source to it: its spec reached the base,
 #      its work did not, and it is named. This is why Q1 rejected "every spec the base tip lacks".
-r=$(make_repo scancarried 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo scancarried 1; spec_off_name "$r" feature/12-x 12-x
 squash_merge "$r" feature/12-x
 ( cd "$r" && git checkout -q feature/12-x && echo carried >> src/main.txt \
   && git commit -qam "work after the merge" && git checkout -q main ) >/dev/null 2>&1
@@ -1652,7 +1695,7 @@ case "$err" in *"  feature/12-x — .specs/12-x/spec.md:"*) c2=ok ;; *) c2=no ;;
 #      Both change source too, and the spec is finished with a receipt that reads stale at their
 #      tips, so neither the shipped skip nor an empty state is what keeps them silent: a scan that
 #      counted a rename or an edit would name them.
-r=$(make_repo scanmoves 1)
+fixture r make_repo scanmoves 1
 ( cd "$r" && git checkout -q main && sed -i.bak 's/- \[ \] T1/- [x] T1/' .specs/9-feature/spec.md \
   && rm .specs/9-feature/spec.md.bak && git commit -qam "finish 9" \
   && printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(git rev-parse HEAD)" > .specs/9-feature/.review-receipt \
@@ -1668,7 +1711,7 @@ case "$out" in *"exit=0"*) report "branches that move or edit a spec the base ca
 
 # 364. #316 AC6, the scan — a branch whose specs git cannot list is named, saying so. Case 355's
 #      damage, read from `main`: the merge base's `.specs` tree is gone from the object store.
-r=$(make_repo scanlistfail 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo scanlistfail 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git checkout -q main && git branch -qD 9-feature && t=$(git rev-parse main:.specs) \
   && rm -f ".git/objects/$(printf '%s' "$t" | cut -c1-2)/$(printf '%s' "$t" | cut -c3-)" \
   && ! git cat-file -e "$t" ) >/dev/null 2>&1 && c0=ok || c0=no
@@ -1685,13 +1728,13 @@ case "$err" in *"  feature/12-x — git could not list the specs it adds"*) c2=o
 #     An absent field is the sharper of the two, because `git diff ..<tip>` resolves an
 #     omitted left side to HEAD — which on the current branch is <tip> itself, so the diff
 #     comes back empty and a receipt recording no commit whatsoever reads as current.
-r=$(make_repo shaless 0)
+fixture r make_repo shaless 0
 printf 'verdict=CLEAN\n' > "$r/.specs/9-feature/.review-receipt"
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out$err" in *"exit=2"*"cannot be resolved"*) report "a CLEAN receipt with no reviewed_sha blocks" ok ;;
                  *) report "a CLEAN receipt with no reviewed_sha blocks" no "$out $err" ;; esac
 
-r=$(make_repo shagone 0)
+fixture r make_repo shagone 0
 printf 'reviewed_sha=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\nverdict=CLEAN\n' > "$r/.specs/9-feature/.review-receipt"
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out$err" in *"exit=2"*"cannot be resolved"*) report "a receipt naming an unreachable commit blocks" ok ;;
@@ -1705,7 +1748,7 @@ case "$out$err" in *"exit=2"*"cannot be resolved"*) report "a receipt naming an 
 # asserted the ordering was pinned when it was not.
 
 # 92. The scan must report a parked branch's non-CLEAN verdict, not merely its existence.
-r=$(make_repo parkedblocked 1); park_spec "$r" 12-parked 0 BLOCKED
+fixture r make_repo parkedblocked 1; park_spec "$r" 12-parked 0 BLOCKED
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -1719,7 +1762,7 @@ case "$err" in *"BLOCKED"*) c2=ok ;; *) c2=no ;; esac
 # consumes this state inlines it into stderr and into the JSON reason. The suite was green
 # through exactly that regression, because no case had ever asserted the payload: case 7 and
 # the three-spelling loop both assert `exit=2` and nothing more.
-r=$(make_repo parkedstale 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r make_repo parkedstale 1; park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q 12-parked && echo five >> src/main.txt && git commit -qam more \
   && git checkout -q main ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -1783,7 +1826,7 @@ case "$out" in *"exit=0"*) report "a branch merged into a remote-only origin/mas
 
 # 98. The scan names an unresolvable reviewed_sha as such, rather than falling through to the
 #     generic sentence. Cases 92 and 93 do this for the other two states.
-r=$(make_repo parkedghost 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r make_repo parkedghost 1; park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q 12-parked \
   && printf 'reviewed_sha=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\nverdict=CLEAN\n' > .specs/12-parked/.review-receipt \
   && git commit -qam "ghost receipt" && git checkout -q main ) >/dev/null 2>&1
@@ -1803,7 +1846,7 @@ case "$err" in *"cannot be resolved"*) c3=ok ;; *) c3=no ;; esac
 # asking about a commit that exists nowhere else.
 
 uw_repo() {  # <name> [<open tasks on 9-feature, default 1>]
-  _r=$(make_repo "$1" "${2:-1}")
+  fixture _r make_repo "$1" "${2:-1}"
   mkdir -p "$_r/scripts"
   cp "$ROOT/assets/check-unreviewed-work.sh" "$_r/scripts/"
   echo "$_r"
@@ -1811,7 +1854,7 @@ uw_repo() {  # <name> [<open tasks on 9-feature, default 1>]
 run_uw() { _d=$1; shift; ( cd "$_d" || exit 9; sh scripts/check-unreviewed-work.sh "$@" 2>"$TMP/uwerr"; echo "exit=$?" ) }
 
 # 84. A head branch carrying finished, unreviewed work fails the check.
-r=$(uw_repo uw-unreviewed 0)
+fixture r uw_repo uw-unreviewed 0
 out=$(run_uw "$r"); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"9-feature"*) c2=ok ;; *) c2=no ;; esac
@@ -1821,7 +1864,7 @@ case "$err" in *"9-feature"*) c2=ok ;; *) c2=no ;; esac
 # 85. THE POINT OF THIS LAYER. The same repository, with HEAD parked somewhere else entirely,
 #     and the branch and commit supplied the way the pull-request event supplies them. Moving
 #     HEAD is what silences the hook; it must do nothing here.
-r=$(uw_repo uw-detached 1); park_spec "$r" 12-parked 0
+fixture r uw_repo uw-detached 1; park_spec "$r" 12-parked 0
 tip=$( cd "$r" && git rev-parse 12-parked )
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_uw "$r" 12-parked "$tip"); err=$(cat "$TMP/uwerr")
@@ -1833,7 +1876,7 @@ case "$err" in *"12-parked"*) c2=ok ;; *) c2=no ;; esac
   || report "check-unreviewed-work cannot be satisfied by moving HEAD" no "exit=$c1 names-branch=$c2 ($out)"
 
 # 86. A reviewed head branch passes.
-r=$(uw_repo uw-clean 1); park_spec "$r" 12-parked 0 CLEAN
+fixture r uw_repo uw-clean 1; park_spec "$r" 12-parked 0 CLEAN
 tip=$( cd "$r" && git rev-parse 12-parked )
 ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
 out=$(run_uw "$r" 12-parked "$tip")
@@ -1843,7 +1886,7 @@ case "$out" in *"exit=0"*) report "check-unreviewed-work passes a reviewed branc
 # 87. A head branch with no spec passes — most pull requests in most projects — but it must
 #     say what it examined. "Nothing to check" and "checked, clean" sharing one sentence is
 #     #16's shape and the thing #39 is open about.
-r=$(uw_repo uw-nospec 1)
+fixture r uw_repo uw-nospec 1
 ( cd "$r" && git checkout -q -b bookkeeping ) >/dev/null 2>&1
 out=$(run_uw "$r"); said=$(printf '%s' "$out" | sed 's/exit=[0-9]*//')
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
@@ -1853,7 +1896,7 @@ case "$said" in *"no spec"*|*"bookkeeping"*) c2=ok ;; *) c2=no ;; esac
 
 # 88. It must FAIL, not skip, when it cannot find gate-lib.sh. A guard that cannot ask its
 #     question and reports success is the bug this whole spec is about, one layer out.
-r=$(uw_repo uw-nolib 0); rm -f "$r/hooks/gate-lib.sh"
+fixture r uw_repo uw-nolib 0; rm -f "$r/hooks/gate-lib.sh"
 out=$(run_uw "$r"); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=0"*) c1=no ;; *) c1=ok ;; esac
 case "$err" in *gate-lib*) c2=ok ;; *) c2=no ;; esac
@@ -1864,7 +1907,7 @@ case "$err" in *gate-lib*) c2=ok ;; *) c2=no ;; esac
 #     state every project installed before this shipped is in. Case 29 is the same failure for
 #     the same reason: a correct diagnosis sends the author to re-copy the hook, a wrong one
 #     sends them to edit a spec that is fine.
-r=$(uw_repo uw-oldlib 0)
+fixture r uw_repo uw-oldlib 0
 cat > "$r/hooks/gate-lib.sh" <<'OLDLIB'
 gate_pass() { printf '{}\n'; exit 0; }
 gate_block() { printf '%s\n' "$1" >&2; exit 2; }
@@ -1887,7 +1930,7 @@ case "$err" in *"re-copy"*|*"Re-copy"*) c3=ok ;; *) c3=no ;; esac
 # fetched and head.sha is absent, so the whole layer would have been a no-op wherever the
 # init instruction's `fetch-depth: 0` was not followed. A force-push reproduces it with full
 # history. Both READMEs describe this layer as the one that cannot be stepped around.
-r=$(uw_repo uw-nosha 0)
+fixture r uw_repo uw-nosha 0
 out=$(run_uw "$r" 9-feature deadbeefdeadbeefdeadbeefdeadbeefdeadbeef); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=0"*) c1=no ;; *) c1=ok ;; esac
 case "$err" in *"cannot resolve"*) c2=ok ;; *) c2=no ;; esac
@@ -1899,7 +1942,7 @@ case "$err" in *"fetch-depth"*) c3=ok ;; *) c3=no ;; esac
 #      `rev-parse --abbrev-ref HEAD`, which lengthens to `heads/12-parked`, so the checker said
 #      the branch "carries no spec" and exited 0 over a finished, unreviewed one. CI passes both
 #      arguments from the event and never reached this; a person checking their own branch did.
-r=$(uw_repo uw-tagshadow 1); park_spec "$r" 12-parked 0
+fixture r uw_repo uw-tagshadow 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git tag 12-parked 12-parked && git checkout -q 12-parked ) >/dev/null 2>&1
 out=$(run_uw "$r"); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -1910,7 +1953,7 @@ case "$err" in *"  12-parked — every task is ticked and no reviewer receipt ex
 # 185. #233 — the branch name given alone, with a tag of the same name at another commit. The
 #      commit came from resolving the bare name, which takes the tag first, so the checker read
 #      `main`'s tree in the branch's place and said it carried no spec.
-r=$(uw_repo uw-tagelsewhere 1); park_spec "$r" 12-parked 0
+fixture r uw_repo uw-tagelsewhere 1; park_spec "$r" 12-parked 0
 ( cd "$r" && git checkout -q main && git tag 12-parked main ) >/dev/null 2>&1
 out=$(run_uw "$r" 12-parked); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -1928,7 +1971,7 @@ case "$err" in *"  12-parked — every task is ticked and no reviewer receipt ex
 #      RED-CAPABLE under the named mutation "anything but named is no spec": the checker's test
 #      written `if ! gate_tree_names "$sha" "$spec"; then`. Run, not reasoned: it takes the tree
 #      half red, leaves the blob half green as in case 198, and touches no other case.
-r=$(uw_repo uw-objgone 0)
+fixture r uw_repo uw-objgone 0
 unget_blob "$r" 9-feature .specs/9-feature/spec.md && c0=ok || c0=no
 tip=$( cd "$r" && git rev-parse 9-feature )
 out=$(run_uw "$r" 9-feature "$tip"); err=$(cat "$TMP/uwerr")
@@ -1936,7 +1979,7 @@ case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"  9-feature — its spec cannot be read"*) c2=ok ;; *) c2=no ;; esac
 case "$out" in *"carries no spec"*) c3=no ;; *) c3=ok ;; esac
 
-r=$(uw_repo uw-treegone 0)
+fixture r uw_repo uw-treegone 0
 unget_tree "$r" 9-feature && c4=ok || c4=no
 tip=$( cd "$r" && git rev-parse 9-feature )
 out=$(run_uw "$r" 9-feature "$tip"); err=$(cat "$TMP/uwerr")
@@ -1961,7 +2004,7 @@ case "$err" in *"  9-feature — its spec cannot be read"*) c6=ok ;; *) c6=no ;;
 #      named" is a 2. Before that mapping the 127 reached gate_spec_review_state, which reads
 #      any status but 1 and 2 as a spec it read, and this fixture's finished, unreviewed branch
 #      passed.
-r=$(uw_repo uw-noreader 0)
+fixture r uw_repo uw-noreader 0
 python3 - "$r" gate_tree_names <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "hooks", "gate-lib.sh")
@@ -1986,7 +2029,7 @@ rd=$( cd "$r" && . hooks/gate-lib.sh && _gate_read HEAD .specs/9-feature/spec.md
 c=''
 for shape in "feature/12-x 12-x .specs/12-x" "12-xx 12-x .specs/12-x" "12-x 12-x .specs/_archive/12-x"; do
   set -- $shape
-  r=$(uw_repo "uw-off-$(printf '%s' "$1" | tr '/' '-')" 1); spec_off_name "$r" "$1" "$2"
+  fixture r uw_repo "uw-off-$(printf '%s' "$1" | tr '/' '-')" 1; spec_off_name "$r" "$1" "$2"
   [ "$3" = .specs/12-x ] || ( cd "$r" && mkdir -p .specs/_archive && git mv .specs/12-x .specs/_archive/12-x \
     && git commit -qm "archived on its own branch" ) >/dev/null 2>&1
   tip=$( cd "$r" && git rev-parse "refs/heads/$1" ); ( cd "$r" && git checkout -q main ) >/dev/null 2>&1
@@ -2001,7 +2044,7 @@ case "$c" in *no*) report "check-unreviewed-work fails each reproduction shape o
 #      against it rather than against the candidate list: here local `main` has merged the spec
 #      branch, so the list would answer with a base that already holds the spec and the head would
 #      add nothing against it. The base the pull request names does not.
-r=$(uw_repo uw-off-base 1); spec_off_name "$r" feature/12-x 12-x
+fixture r uw_repo uw-off-base 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git checkout -q main && git tag prbase main && git merge -q feature/12-x ) >/dev/null 2>&1
 tip=$( cd "$r" && git rev-parse feature/12-x ); pb=$( cd "$r" && git rev-parse prbase )
 out=$(run_uw "$r" feature/12-x "$tip"); c1=$out
@@ -2015,7 +2058,7 @@ case "$err" in *"  feature/12-x — .specs/12-x/spec.md: every task is ticked"*)
 # 367. #316 — the base argument is an assertion about a repository this process has not checked, as
 #      the head commit is (case 95), and a base it cannot resolve fails rather than falling back to
 #      a reading the event did not ask for.
-r=$(uw_repo uw-off-nobase 1)
+fixture r uw_repo uw-off-nobase 1
 ( cd "$r" && git checkout -q -b bookkeeping ) >/dev/null 2>&1
 tip=$( cd "$r" && git rev-parse bookkeeping )
 out=$(run_uw "$r" bookkeeping "$tip" deadbeefdeadbeefdeadbeefdeadbeefdeadbeef); err=$(cat "$TMP/uwerr")
@@ -2025,7 +2068,7 @@ case "$err" in *"cannot resolve base commit"*"fetch-depth"*) c2=ok ;; *) c2=no ;
   || report "check-unreviewed-work fails on a base commit it cannot see" no "exit=$c1 says-why=$c2 ($out)"
 
 # 368. #316 AC6, CI — a head whose specs git cannot list fails, saying so. Case 355's damage.
-r=$(uw_repo uw-off-listfail 1); spec_off_name "$r" feature/12-x 12-x
+fixture r uw_repo uw-off-listfail 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git checkout -q main && t=$(git rev-parse main:.specs) \
   && rm -f ".git/objects/$(printf '%s' "$t" | cut -c1-2)/$(printf '%s' "$t" | cut -c3-)" \
   && ! git cat-file -e "$t" ) >/dev/null 2>&1 && c0=ok || c0=no
@@ -2039,7 +2082,7 @@ case "$err" in *"could not list the specs"*) c2=ok ;; *) c2=no ;; esac
 # 369. #316 — a gate-lib.sh without gate_branch_specs, under this checker: case 200's guard for the
 #      reader this spec added. Against an older library the call is a command not found, the list
 #      comes back empty, and a head carrying a spec not named for it goes on to "carries no spec".
-r=$(uw_repo uw-off-oldlib 1); spec_off_name "$r" feature/12-x 12-x
+fixture r uw_repo uw-off-oldlib 1; spec_off_name "$r" feature/12-x 12-x
 python3 - "$r" gate_branch_specs <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "hooks", "gate-lib.sh")
@@ -2057,7 +2100,7 @@ case "$err" in *"re-copy"*|*"Re-copy"*) c3=ok ;; *) c3=no ;; esac
 
 # 370. #316 AC5, CI — a head that moves a spec the base carries adds none, and passes saying what it
 #      examined: case 87's sentence, not a success it did not earn.
-r=$(uw_repo uw-off-sweep 1)
+fixture r uw_repo uw-off-sweep 1
 ( cd "$r" && git checkout -q -b sweep main && mkdir -p .specs/_archive && git mv .specs/9-feature .specs/_archive/9-feature \
   && echo sweepwork >> src/main.txt && git commit -qam "archive, and some source" && git checkout -q main ) >/dev/null 2>&1
 tip=$( cd "$r" && git rev-parse sweep )
@@ -2072,7 +2115,7 @@ case "$out" in *"carries no spec"*) c2=ok ;; *) c2=no ;; esac
 #      pairs the two at git's 50% similarity, and every spec shares the template's headings, so the
 #      diff said "renamed", `--diff-filter=A` dropped the new spec, and the gate and CI passed.
 #      c0 asserts the pairing really happens here, or the case would prove nothing.
-r=$(uw_repo lookalike 1)
+fixture r uw_repo lookalike 1
 ( cd "$r" && git checkout -q main && git branch -qD 9-feature && git checkout -q -b feature/40-new main && mkdir -p .specs/40-new \
   && sed 's/9-feature/40-new/; s/- \[ \] T1/- [x] T1/' .specs/9-feature/spec.md > .specs/40-new/spec.md \
   && git rm -rq .specs/9-feature && echo work >> src/main.txt && git add .specs src \
@@ -2093,7 +2136,7 @@ case "$uerr" in *".specs/40-new/spec.md: every task is ticked"*) c4=ok ;; *) c4=
 #      `origin/main` alone, both specs became `main`'s own and each receipt read stale at the merge
 #      tip, so the gate blocked on `main`, on a branch cut from it, and named `main` from elsewhere.
 #      The merge base is taken against every candidate, so all three are silent, as before #316.
-r=$(make_repo lagbase 1)
+fixture r make_repo lagbase 1
 ( cd "$r" && git checkout -q main && git update-ref refs/remotes/origin/main main ) >/dev/null 2>&1
 park_spec "$r" 12-a 0 CLEAN
 # 13-b by hand, at its own file: park_spec appends the same line to src/main.txt on every branch,
@@ -2119,7 +2162,7 @@ case "$out" in *"exit=0") c3=ok ;; *) c3=no ;; esac
 #      repository whose default branch is neither `main` nor `master`, with no `origin/HEAD`, resolves
 #      no candidate; the check then printed that the head adds no spec, and exited 0, without having
 #      asked. A pull request always has a base, so it fails and names the missing argument.
-r=$(uw_repo uw-nobase 1); spec_off_name "$r" feature/12-x 12-x
+fixture r uw_repo uw-nobase 1; spec_off_name "$r" feature/12-x 12-x
 ( cd "$r" && git branch -m main trunk ) >/dev/null 2>&1
 tip=$( cd "$r" && git rev-parse feature/12-x )
 out=$(run_uw "$r" feature/12-x "$tip"); err=$(cat "$TMP/uwerr")
@@ -2130,7 +2173,7 @@ case "$err" in *"no base"*"base.sha"*) c2=ok ;; *) c2=no ;; esac
 
 # 376. #316 review round 1, LOW — the digest has no channel to block on, but it must not say "no spec"
 #      when git could not list the specs. Case 355's damage.
-r=$(make_repo dg-listfail 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo dg-listfail 1; spec_off_name "$r" feature/12-x 12-x
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && t=$(git rev-parse main:.specs) \
   && rm -f ".git/objects/$(printf '%s' "$t" | cut -c1-2)/$(printf '%s' "$t" | cut -c3-)" ) >/dev/null 2>&1
@@ -2182,7 +2225,7 @@ fi
 #      the state. The scan and CI block on it already, through gate_review_state_sentence's
 #      default arm. Every real state has an arm, so the fixture's library is given one that has
 #      none. RED-CAPABLE under "delete the `*)` arm in check_current_branch".
-r=$(make_repo unknownstate 0)
+fixture r make_repo unknownstate 0
 printf '\ngate_spec_review_state() { printf %%s some-new-state; }\n' >> "$r/hooks/gate-lib.sh"
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -2198,7 +2241,7 @@ case "$err" in *"'some-new-state'"*"does not recognise"*) c3=ok ;; *) c3=no ;; e
 #      succeeds, and the gate stays silent.
 #      RED-CAPABLE under "discard the diff's status in gate_spec_review_state", and the message
 #      half under "delete the `uncompared=*` arm in check_current_branch".
-r=$(make_repo badglobstale 0 ':(globs)src/**/*.txt')
+fixture r make_repo badglobstale 0 ':(globs)src/**/*.txt'
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo three >> src/main.txt && git commit -qam more ) >/dev/null 2>&1
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
@@ -2207,7 +2250,7 @@ case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *"could not compare"*) c3=ok ;; *) c3=no ;; esac
 case "$err" in *"- Source globs:"*) c4=ok ;; *) c4=no ;; esac
 case "$err" in *"Invalid pathspec magic 'globs'"*) c5=ok ;; *) c5=no ;; esac
-r=$(make_repo goodglobcurrent 0 ':(glob)src/**/*.txt')
+fixture r make_repo goodglobcurrent 0 ':(glob)src/**/*.txt'
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r" && git rev-parse HEAD)" > "$r/.specs/9-feature/.review-receipt"
 ( cd "$r" && echo note > NOTES.md && git add NOTES.md && git commit -qm docs ) >/dev/null 2>&1
 ctl=$(run_gate "$r")
@@ -2220,7 +2263,7 @@ case "$ctl" in *"exit=0"*) c6=ok ;; *) c6=no ;; esac
 #      under `:(glob)` with no source change after the receipt, both stay silent.
 #      RED-CAPABLE under "discard the diff's status in gate_spec_review_state", and the message
 #      half under "delete the `uncompared=*` arm in gate_review_state_sentence".
-r=$(make_repo badglobscan 1 ':(globs)src/**/*.txt'); mkdir -p "$r/scripts"
+fixture r make_repo badglobscan 1 ':(globs)src/**/*.txt'; mkdir -p "$r/scripts"
 cp "$ROOT/assets/check-unreviewed-work.sh" "$r/scripts/"
 park_spec "$r" 12-parked 0 CLEAN
 ( cd "$r" && git checkout -q 12-parked && echo more >> src/main.txt && git commit -qam more \
@@ -2232,7 +2275,7 @@ case "$err" in *"  12-parked — git could not compare"*"Invalid pathspec magic 
 uw=$(run_uw "$r" 12-parked "$tip"); uwerr=$(cat "$TMP/uwerr")
 case "$uw" in *"exit=1"*) c3=ok ;; *) c3=no ;; esac
 case "$uwerr" in *"12-parked — git could not compare"*"- Source globs:"*) c4=ok ;; *) c4=no ;; esac
-r=$(make_repo goodglobscan 1 ':(glob)src/**/*.txt'); mkdir -p "$r/scripts"
+fixture r make_repo goodglobscan 1 ':(glob)src/**/*.txt'; mkdir -p "$r/scripts"
 cp "$ROOT/assets/check-unreviewed-work.sh" "$r/scripts/"
 park_spec "$r" 12-parked 0 CLEAN
 tip=$( cd "$r" && git rev-parse 12-parked )
@@ -2248,7 +2291,7 @@ case "$ctl$ctluw" in *"exit=0"*"exit=0"*) c5=ok ;; *) c5=no ;; esac
 
 # A 9-feature repository whose spec ends in the given text, committed, with the CI check copied in.
 shaped_repo() {  # <name> <the spec below its Requirements section>
-  _r=$(uw_repo "$1" 0)
+  fixture _r uw_repo "$1" 0
   printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** an acceptance criterion, deliberately left unticked.\n\n%s\n' "$2" > "$_r/.specs/9-feature/spec.md"
   ( cd "$_r" && git add .specs && git commit -qm "spec: reshaped" ) >/dev/null 2>&1
   echo "$_r"
@@ -2291,13 +2334,13 @@ shape_text() {  # <shape> <x or a space>
 #      count reads the shapes the total does.
 #      RED-CAPABLE under "an unticked task is a hyphen after spaces".
 for shape in subheadings star plus dot paren tab named renumbered; do
-  r=$(shaped_repo "shape-$shape-done" "$(shape_text "$shape" x)")
+  fixture r shaped_repo "shape-$shape-done" "$(shape_text "$shape" x)"
   got=$(three_readers "$r")
   case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
   case "$(cat "$TMP/tr.branch.out")" in *'"decision":"continue"'*) json=ok ;; *) json=no ;; esac
   [ "$got $said $json" = "2 2 1 ok ok" ] && report "finished tasks block in every reader: $shape" ok \
     || report "finished tasks block in every reader: $shape" no "branch scan ci = $got, want 2 2 1; says-no-receipt=$said json=$json"
-  r=$(shaped_repo "shape-$shape-open" "$(shape_text "$shape" ' ')")
+  fixture r shaped_repo "shape-$shape-open" "$(shape_text "$shape" ' ')"
   got=$(three_readers "$r")
   [ "$got" = "0 0 0" ] && report "an open task stays silent in every reader: $shape" ok \
     || report "an open task stays silent in every reader: $shape" no "branch scan ci = $got, want 0 0 0"
@@ -2307,9 +2350,9 @@ done
 #      `3.` is not. With `## 3. Design` holding an unticked checkbox and `## 4. Tasks` ticked, the
 #      spec is finished; with the Design checkbox ticked and a task open, it is not.
 #      RED-CAPABLE under "the heading numbered `3.` is read beside one named Tasks".
-r=$(shaped_repo named-wins-done "$(printf '## 3. Design\n- [ ] decide the shape\n\n## 4. Tasks\n- [x] T1')")
+fixture r shaped_repo named-wins-done "$(printf '## 3. Design\n- [ ] decide the shape\n\n## 4. Tasks\n- [x] T1')"
 done_got=$(three_readers "$r")
-r=$(shaped_repo named-wins-open "$(printf '## 3. Design\n- [x] decide the shape\n\n## 4. Tasks\n- [ ] T1')")
+fixture r shaped_repo named-wins-open "$(printf '## 3. Design\n- [x] decide the shape\n\n## 4. Tasks\n- [ ] T1')"
 open_got=$(three_readers "$r")
 [ "$done_got | $open_got" = "2 2 1 | 0 0 0" ] && report "a heading named Tasks is read, not the section numbered 3" ok \
   || report "a heading named Tasks is read, not the section numbered 3" no "finished = $done_got, want 2 2 1; open = $open_got, want 0 0 0"
@@ -2320,12 +2363,12 @@ open_got=$(three_readers "$r")
 #      The fence is built from a variable so that no backtick sits inside a substitution.
 #      RED-CAPABLE under "a line inside a fence is read as any other line".
 fence='```'
-r=$(shaped_repo fence-comment "$(printf '## 3. Tasks\n%ssh\n# run the suite\n%s\n- [x] T1' "$fence" "$fence")")
+fixture r shaped_repo fence-comment "$(printf '## 3. Tasks\n%ssh\n# run the suite\n%s\n- [x] T1' "$fence" "$fence")"
 after_got=$(three_readers "$r")
 # The message as well as the exits: with the fence unread, the task after it is unplaced, and
 # case 468's block would stand in for the one this case is about.
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
-r=$(shaped_repo fence-example "$(printf '## 3. Tasks\n- [x] T1\n  ~~~markdown\n  - [ ] an example, not a task\n  ~~~')")
+fixture r shaped_repo fence-example "$(printf '## 3. Tasks\n- [x] T1\n  ~~~markdown\n  - [ ] an example, not a task\n  ~~~')"
 example_got=$(three_readers "$r")
 [ "$after_got $said | $example_got" = "2 2 1 ok | 2 2 1" ] && report "a fenced block holds neither headings nor tasks" ok \
   || report "a fenced block holds neither headings nor tasks" no "tasks after a fenced comment = $after_got says-no-receipt=$said, a fenced example = $example_got, want 2 2 1 for both"
@@ -2342,7 +2385,7 @@ for shape in heading marker fence; do
     marker)  text=$(printf '## 3. Tasks\n[x] T1') ;;
     fence)   text=$(printf '## 3. Tasks\n%ssh\n- [x] T1' "$fence") ;;
   esac
-  r=$(shaped_repo "unplaced-$shape" "$text")
+  fixture r shaped_repo "unplaced-$shape" "$text"
   got=$(three_readers "$r")
   said=''
   for m in branch scan ci; do
@@ -2358,13 +2401,13 @@ done
 #      neither blocks an open spec nor replaces the receipt question on a finished one.
 #      RED-CAPABLE under "Requirements is the heading numbered `1.` only" and "an unplaced line
 #      is reported whatever was counted".
-r=$(uw_repo draft-named-reqs 0)
+fixture r uw_repo draft-named-reqs 0
 printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## Requirements\n- [ ] **AC1:** an acceptance criterion.\n\n## Tasks\n<not written yet>\n' > "$r/.specs/9-feature/spec.md"
 ( cd "$r" && git add .specs && git commit -qm "spec: draft" ) >/dev/null 2>&1
 draft_got=$(three_readers "$r")
-r=$(shaped_repo stray-open "$(printf '## 3. Tasks\n- [ ] T1\n\n## 4. Follow-ups\n- [ ] later')")
+fixture r shaped_repo stray-open "$(printf '## 3. Tasks\n- [ ] T1\n\n## 4. Follow-ups\n- [ ] later')"
 open_got=$(three_readers "$r")
-r=$(shaped_repo stray-done "$(printf '## 3. Tasks\n- [x] T1\n\n## 4. Follow-ups\n- [ ] later')")
+fixture r shaped_repo stray-done "$(printf '## 3. Tasks\n- [x] T1\n\n## 4. Follow-ups\n- [ ] later')"
 done_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
 [ "$draft_got | $open_got | $done_got $said" = "0 0 0 | 0 0 0 | 2 2 1 ok" ] && report "an unplaced checkbox blocks only where no task is counted" ok \
@@ -2374,7 +2417,7 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) 
 #      the old rule, and told a session "0 task(s) still open" about a spec holding two open
 #      tasks written with `*` under sub-headings.
 #      RED-CAPABLE under "the digest counts hyphens under `3.` itself".
-r=$(shaped_repo digest-shape "$(printf '## 3. Tasks\n### Phase 1\n* [x] T1\n### Phase 2\n* [ ] T2\n* [ ] T3')")
+fixture r shaped_repo digest-shape "$(printf '## 3. Tasks\n### Phase 1\n* [x] T1\n### Phase 2\n* [ ] T2\n* [ ] T3')"
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
 case "$(cat "$TMP/dgout")" in
@@ -2388,7 +2431,7 @@ esac
 #      Every reader blocks and says the tasks could not be read.
 #      RED-CAPABLE under "the reader's exit status is not read", and the message halves under
 #      "delete the `tasks-unread=*` arm" in check_spec_here and in gate_review_state_sentence.
-r=$(shaped_repo reader-dies "$(shape_text star x)")
+fixture r shaped_repo reader-dies "$(shape_text star x)"
 mkdir -p "$r/bin"
 printf '#!/bin/sh\ncase "$*" in *unplaced*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v awk)" > "$r/bin/awk"
 chmod +x "$r/bin/awk"
@@ -2405,7 +2448,7 @@ done
 #      the finished spec is read and blocks on its missing receipt. Other awks do not abort, so
 #      this half is red-capable where awk is BWK's.
 #      RED-CAPABLE under "the reader runs awk in the inherited locale".
-r=$(shaped_repo reader-bad-byte "$(printf '## 2. Design\nA stray \377 byte.\n\n## 3. Tasks\n- [x] T1')")
+fixture r shaped_repo reader-bad-byte "$(printf '## 2. Design\nA stray \377 byte.\n\n## 3. Tasks\n- [x] T1')"
 got=$(LC_ALL=en_US.UTF-8; export LC_ALL; three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
 [ "$got $said" = "2 2 1 ok" ] && report "an invalid byte in a spec does not stop the task reader" ok \
@@ -2419,18 +2462,18 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) 
 #      only fenced checkbox sits under Requirements.
 #      RED-CAPABLE under "a line inside a fence is never unplaced", and the control under "a
 #      fenced checkbox under Requirements is unplaced".
-r=$(shaped_repo fenced-tasks "$(printf '## 3. Tasks\n%smarkdown\n- [x] T1\n- [x] T2\n%s' "$fence" "$fence")")
+fixture r shaped_repo fenced-tasks "$(printf '## 3. Tasks\n%smarkdown\n- [x] T1\n- [x] T2\n%s' "$fence" "$fence")"
 tasks_got=$(three_readers "$r")
 said=''
 for m in branch scan ci; do
   case "$(cat "$TMP/tr.$m")" in *"no task the gate can read, but line 9 looks like"*) said="$said ok" ;; *) said="$said no" ;; esac
 done
-r=$(uw_repo fenced-whole 0)
+fixture r uw_repo fenced-whole 0
 printf '%smarkdown\n# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
 ( cd "$r" && git add .specs && git commit -qm "spec: fenced whole" ) >/dev/null 2>&1
 whole_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no task the gate can read, but line 6 looks like"*) whole_said=ok ;; *) whole_said=no ;; esac
-r=$(uw_repo fenced-requirement 0)
+fixture r uw_repo fenced-requirement 0
 printf '# Spec: feature\n- Slug: 9-feature   Status: draft\n\n## 1. Requirements\n- Reproduction:\n%s\n- [x] T1\n%s\n\n## 3. Tasks\n<not written yet>\n' "$fence" "$fence" > "$r/.specs/9-feature/spec.md"
 ( cd "$r" && git add .specs && git commit -qm "spec: draft with a fenced reproduction" ) >/dev/null 2>&1
 draft_got=$(three_readers "$r")
@@ -2446,17 +2489,17 @@ crlf_spec() {  # <repo> <the Tasks section's body> — a spec with a fenced bloc
     | awk '{ printf "%s\r\n", $0 }' > "$1/.specs/9-feature/spec.md"
   ( cd "$1" && git add .specs && git commit -qm "spec: crlf" ) >/dev/null 2>&1
 }
-r=$(uw_repo crlf-done 0); crlf_spec "$r" '- [x] T1'
+fixture r uw_repo crlf-done 0; crlf_spec "$r" '- [x] T1'
 done_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
-r=$(uw_repo crlf-draft 0); crlf_spec "$r" '<not written yet>'
+fixture r uw_repo crlf-draft 0; crlf_spec "$r" '<not written yet>'
 draft_got=$(three_readers "$r")
 [ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "a CRLF spec reads as the same spec with LF endings" ok \
   || report "a CRLF spec reads as the same spec with LF endings" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
 
 # A whole spec file for 9-feature, committed, with the CI check copied in.
 whole_spec_repo() {  # <name> <the spec's text>
-  _r=$(uw_repo "$1" 0)
+  fixture _r uw_repo "$1" 0
   printf '%s\n' "$2" > "$_r/.specs/9-feature/spec.md"
   ( cd "$_r" && git add .specs && git commit -qm "spec: rewritten" ) >/dev/null 2>&1
   echo "$_r"
@@ -2468,7 +2511,7 @@ whole_spec_repo() {  # <name> <the spec's text>
 #      exemption ends at the first fenced line shaped like a heading: the criterion on line 8
 #      stays exempt, the task on line 11 is unplaced.
 #      RED-CAPABLE under "a fence under Requirements exempts every line in it".
-r=$(whole_spec_repo fence-from-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- Reproduction:\n%ssh\nsh hooks/review-gate.sh\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s' "$fence" "$fence")")
+fixture r whole_spec_repo fence-from-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- Reproduction:\n%ssh\nsh hooks/review-gate.sh\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [x] T1\n%s' "$fence" "$fence")"
 got=$(three_readers "$r")
 said=''
 for m in branch scan ci; do
@@ -2480,10 +2523,10 @@ done
 # 479. #299 AC13 — a line that begins with an inline triple-backtick span is not a fence. Read as
 #      one it never closed: a finished spec blocked on the wrong message, and a draft blocked.
 #      RED-CAPABLE under "three backticks at the start of a line open a fence".
-r=$(shaped_repo span-done "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n- [x] T1' "$fence" "$fence")")
+fixture r shaped_repo span-done "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n- [x] T1' "$fence" "$fence")"
 done_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
-r=$(shaped_repo span-draft "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n<not written yet>' "$fence" "$fence")")
+fixture r shaped_repo span-draft "$(printf '## 2. Design\n%sfoo%s is how a fence starts.\n\n## 3. Tasks\n<not written yet>' "$fence" "$fence")"
 draft_got=$(three_readers "$r")
 [ "$done_got $said | $draft_got" = "2 2 1 ok | 0 0 0" ] && report "an inline code span at the start of a line opens no fence" ok \
   || report "an inline code span at the start of a line opens no fence" no "finished = $done_got says-no-receipt=$said, want 2 2 1 ok; draft = $draft_got, want 0 0 0"
@@ -2498,19 +2541,19 @@ draft_got=$(three_readers "$r")
 #      RED-CAPABLE under "a line under both headings is a task", the third fixture under "a line
 #      under Requirements inside Tasks is exempt", and the control under "Requirements wins
 #      wherever both headings hold a line".
-r=$(whole_spec_repo tasks-title "$(printf '# Tasks: bulk complete\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n\n## 3. Tasks\n- [x] T1')")
+fixture r whole_spec_repo tasks-title "$(printf '# Tasks: bulk complete\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n\n## 3. Tasks\n- [x] T1')"
 title_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) title_said=ok ;; *) title_said=no ;; esac
-r=$(shaped_repo criteria-in-tasks "$(printf '## Tasks\n### Acceptance criteria\n- [ ] **AC2:** another criterion, left unticked.\n### Work\n- [x] T1')")
+fixture r shaped_repo criteria-in-tasks "$(printf '## Tasks\n### Acceptance criteria\n- [ ] **AC2:** another criterion, left unticked.\n### Work\n- [x] T1')"
 inner_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) inner_said=ok ;; *) inner_said=no ;; esac
-r=$(shaped_repo tasks-under-requirements-heading "$(printf '## Tasks\n### Requirements\n- [x] T1\n- [x] T2')")
+fixture r shaped_repo tasks-under-requirements-heading "$(printf '## Tasks\n### Requirements\n- [x] T1\n- [x] T2')"
 held_got=$(three_readers "$r")
 held_said=''
 for m in branch scan ci; do
   case "$(cat "$TMP/tr.$m")" in *"under a Requirements heading that is itself inside a Tasks section"*) held_said="$held_said ok" ;; *) held_said="$held_said no" ;; esac
 done
-r=$(whole_spec_repo tasks-in-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n### Tasks\n- [x] T1')")
+fixture r whole_spec_repo tasks-in-requirements "$(printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion, left unticked.\n### Tasks\n- [x] T1')"
 ctl_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) ctl_said=ok ;; *) ctl_said=no ;; esac
 [ "$title_got $title_said | $inner_got $inner_said | $held_got$held_said | $ctl_got $ctl_said" = "2 2 1 ok | 2 2 1 ok | 2 2 1 ok ok ok | 2 2 1 ok" ] && report "a criterion under Requirements inside Tasks is not a task" ok \
@@ -2524,9 +2567,9 @@ case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) ctl_said=ok ;;
 phase_spec() {  # <the box of T2: x or a space>
   printf '# Spec: feature\n- Slug: 9-feature   Status: approved\n\n## 1. Background\n- [ ] **AC1:** a criterion, left unticked.\n\n## 3. Tasks\n### 1. Backend\n- [x] T1\n- [%s] T2' "$1"
 }
-r=$(whole_spec_repo numbered-phase-open "$(phase_spec ' ')")
+fixture r whole_spec_repo numbered-phase-open "$(phase_spec ' ')"
 open_got=$(three_readers "$r")
-r=$(whole_spec_repo numbered-phase-done "$(phase_spec x)")
+fixture r whole_spec_repo numbered-phase-done "$(phase_spec x)"
 done_got=$(three_readers "$r")
 case "$(cat "$TMP/tr.branch")" in *"no reviewer receipt exists"*) said=ok ;; *) said=no ;; esac
 [ "$open_got | $done_got $said" = "0 0 0 | 2 2 1 ok" ] && report "a sub-heading numbered 1 inside Tasks holds tasks" ok \
@@ -2568,12 +2611,12 @@ qg_repo() { # qg_repo <name> <validators line, or empty to omit it>
 run_qg() { ( cd "$1" && sh hooks/quality-gate.sh 2>"$TMP/err" ; echo "exit=$?" ) }
 
 # 15. A passing validator -> silent
-r=$(qg_repo qgpass "true"); out=$(run_qg "$r")
+fixture r qg_repo qgpass "true"; out=$(run_qg "$r")
 case "$out" in *"exit=0"*) report "passing validator stays silent" ok ;;
                         *) report "passing validator stays silent" no "$out" ;; esac
 
 # 16. A failing validator -> blocks, on BOTH channels, naming the command
-r=$(qg_repo qgfail "true, sh -c 'echo boom >&2; exit 1'"); out=$(run_qg "$r"); err=$(cat "$TMP/err")
+fixture r qg_repo qgfail "true, sh -c 'echo boom >&2; exit 1'"; out=$(run_qg "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *boom*) c3=ok ;; *) c3=no ;; esac
@@ -2582,7 +2625,7 @@ case "$err" in *boom*) c3=ok ;; *) c3=no ;; esac
 
 # 17. Every validator runs. Stopping at the first failure would report one problem per
 #     turn and make a broken tree take as many turns to fix as it has broken validators.
-r=$(qg_repo qgboth "sh -c 'echo alpha >&2; exit 1', sh -c 'echo omega >&2; exit 1'")
+fixture r qg_repo qgboth "sh -c 'echo alpha >&2; exit 1', sh -c 'echo omega >&2; exit 1'"
 out=$(run_qg "$r"); err=$(cat "$TMP/err")
 case "$err" in *alpha*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *omega*) c2=ok ;; *) c2=no ;; esac
@@ -2591,7 +2634,7 @@ case "$err" in *omega*) c2=ok ;; *) c2=no ;; esac
 
 # 18. No Validators line -> silent. A project that has not declared its validators is not
 #     one whose turns should be blocked by a gate with nothing to run.
-r=$(qg_repo qgnone ""); out=$(run_qg "$r")
+fixture r qg_repo qgnone ""; out=$(run_qg "$r")
 case "$out" in *"exit=0"*) report "absent Validators line stays silent" ok ;;
                         *) report "absent Validators line stays silent" no "$out" ;; esac
 
@@ -2608,12 +2651,12 @@ case "$out" in *"exit=0"*) report "absent Validators line stays silent" ok ;;
 # used to be `[ -f .steering/tech.md ]` inside this file and is now gate_steering_read's
 # return of 1, in another — so nothing here pinned it, and flipping that arm to gate_block
 # would leave the suite green while every install without steering had every turn blocked.
-r=$(qg_repo qgnotech "true"); rm -f "$r/.steering/tech.md"
+fixture r qg_repo qgnotech "true"; rm -f "$r/.steering/tech.md"
 out=$(run_qg "$r")
 case "$out" in *"exit=0"*) report "an absent tech.md still passes" ok ;;
                         *) report "an absent tech.md still passes" no "$out" ;; esac
 
-r=$(qg_repo qgunread "true")
+fixture r qg_repo qgunread "true"
 chmod 000 "$r/.steering/tech.md" 2>/dev/null
 if cat "$r/.steering/tech.md" >/dev/null 2>&1; then
   chmod 644 "$r/.steering/tech.md" 2>/dev/null
@@ -2650,18 +2693,18 @@ qg_seed() { # $1 = repo, $2 = Source globs (default *.txt)
   run_qg "$1" >/dev/null; : > "$1/red.flag"
 }
 
-r=$(qg_repo qg-clean); qg_seed "$r"; out=$(run_qg "$r")
+fixture r qg_repo qg-clean; qg_seed "$r"; out=$(run_qg "$r")
 case "$out" in *"exit=0"*) report "quality gate silent when nothing changed" ok ;;
                         *) report "quality gate silent when nothing changed" no "$out" ;; esac
 
-r=$(qg_repo qg-docs); qg_seed "$r"; echo more >> "$r/NOTES.md"; out=$(run_qg "$r")
+fixture r qg_repo qg-docs; qg_seed "$r"; echo more >> "$r/NOTES.md"; out=$(run_qg "$r")
 case "$out" in *"exit=0"*) report "quality gate silent on a docs-only change" ok ;;
                         *) report "quality gate silent on a docs-only change" no "$out" ;; esac
 
 # Seeded too (#297), so the block below comes from the skip seeing the change rather than from
 # a fresh fixture with no record. RED-CAPABLE under "drop the `update-index` step", which leaves
 # the copy at the committed content and the change unseen.
-r=$(qg_repo qg-src); qg_seed "$r"; echo more >> "$r/src.txt"; out=$(run_qg "$r"); err=$(cat "$TMP/qerr")
+fixture r qg_repo qg-src; qg_seed "$r"; echo more >> "$r/src.txt"; out=$(run_qg "$r"); err=$(cat "$TMP/qerr")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"Quality gate"*) c2=ok ;; *) c2=no ;; esac
 [ "$c1$c2" = "okok" ] && report "quality gate fires on a source change" ok \
@@ -2670,7 +2713,7 @@ case "$err" in *"Quality gate"*) c2=ok ;; *) c2=no ;; esac
 # Seeded too (#297): unseeded, a fresh fixture runs whatever the globs match, and this case
 # would no longer pin the quote strip. RED-CAPABLE under "drop the `tr -d`": `'*.txt'` reaches git
 # with its quotes, matches nothing, and nothing equals the seeded nothing.
-r=$(qg_repo qg-quoted); qg_seed "$r" "'*.txt'"
+fixture r qg_repo qg-quoted; qg_seed "$r" "'*.txt'"
 echo more >> "$r/src.txt"; out=$(run_qg "$r")
 case "$out" in *"exit=2"*) report "quoted globs still match (no fail-open)" ok ;;
                         *) report "quoted globs still match (no fail-open)" no "$out" ;; esac
@@ -2690,7 +2733,7 @@ case "$out" in *"exit=2"*) report "quoted globs still match (no fail-open)" ok ;
 #
 #      RED-CAPABLE under "quote the substitution" — `"$(printf ...)"`. Measured in the spec's
 #      mutation record.
-r=$(qg_repo qg-multiglob); qg_seed "$r" ':(glob)docs/*.md :(glob)*.txt'
+fixture r qg_repo qg-multiglob; qg_seed "$r" ':(glob)docs/*.md :(glob)*.txt'
 echo more >> "$r/NOTES.md"; out=$(run_qg "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 echo more >> "$r/src.txt"; out=$(run_qg "$r"); err=$(cat "$TMP/qerr")
@@ -2839,7 +2882,7 @@ qgp_commit() { ( cd "$1" && git add -A && git commit -qm "$2" ) >/dev/null 2>&1;
 # 239. #297 AC1, AC4 — a red change committed before the gate's first run blocks. There is no
 #      recorded pass, so the gate runs; seeding a record from HEAD instead was measured to pass
 #      this exact tree, which is why no record means run. RED on main: exit 0, no run.
-r=$(qgp_repo qgp-first); echo RED >> "$r/src.txt"; qgp_commit "$r" red
+fixture r qgp_repo qgp-first; echo RED >> "$r/src.txt"; qgp_commit "$r" red
 out=$(run_qg "$r"); err=$(cat "$TMP/qerr")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *RAN-RED*) c2=ok ;; *) c2=no ;; esac
@@ -2848,7 +2891,7 @@ case "$err" in *RAN-RED*) c2=ok ;; *) c2=no ;; esac
 
 # 240. #297 AC1 — the issue's reproduction: a turn passes, the next task is committed red, and
 #      the turn ends. RED on main: the second run is `{}` exit 0 with no validator run.
-r=$(qgp_repo qgp-commit); echo two >> "$r/src.txt"; out1=$(run_qg "$r")
+fixture r qgp_repo qgp-commit; echo two >> "$r/src.txt"; out1=$(run_qg "$r")
 echo RED >> "$r/src.txt"; qgp_commit "$r" 'task 1'; out2=$(run_qg "$r"); err=$(cat "$TMP/qerr")
 case "$out1" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 case "$out2" in *"exit=2"*) c2=ok ;; *) c2=no ;; esac
@@ -2858,14 +2901,14 @@ case "$err" in *RAN-RED*) c3=ok ;; *) c3=no ;; esac
 
 # 241. #297 AC3 — a red commit, then a turn that only commits the work log. The red is not fixed,
 #      so the turn is not clean. RED on main: both runs are `{}` exit 0.
-r=$(qgp_repo qgp-docs-after); echo RED >> "$r/src.txt"; qgp_commit "$r" red; run_qg "$r" >/dev/null
+fixture r qgp_repo qgp-docs-after; echo RED >> "$r/src.txt"; qgp_commit "$r" red; run_qg "$r" >/dev/null
 echo log >> "$r/NOTES.md"; qgp_commit "$r" worklog; out=$(run_qg "$r")
 case "$out" in *"exit=2"*) report "a docs-only turn after a red commit still blocks" ok ;;
                         *) report "a docs-only turn after a red commit still blocks" no "$out" ;; esac
 
 # 242. #297 AC1 — the same on a feature branch cut from main, which is where `implement` works.
 #      RED on main: exit 0.
-r=$(qgp_repo qgp-branch); ( cd "$r" && git checkout -qb 1-feature ) >/dev/null 2>&1
+fixture r qgp_repo qgp-branch; ( cd "$r" && git checkout -qb 1-feature ) >/dev/null 2>&1
 echo RED >> "$r/src.txt"; qgp_commit "$r" red; out=$(run_qg "$r")
 case "$out" in *"exit=2"*) report "a red task committed on a feature branch blocks" ok ;;
                         *) report "a red task committed on a feature branch blocks" no "$out" ;; esac
@@ -2875,7 +2918,7 @@ case "$out" in *"exit=2"*) report "a red task committed on a feature branch bloc
 #      because committing content that passed is not a change. Green on main too, which skips
 #      both for the wrong reason. RED-CAPABLE under "never read the record" (`elif false`),
 #      which also turns the four silence cases above red: measured.
-r=$(qgp_repo qgp-commit-passed); echo two >> "$r/src.txt"; run_qg "$r" >/dev/null; n1=$(qgp_runs "$r")
+fixture r qgp_repo qgp-commit-passed; echo two >> "$r/src.txt"; run_qg "$r" >/dev/null; n1=$(qgp_runs "$r")
 qgp_commit "$r" 'task 1'; out1=$(run_qg "$r"); out2=$(run_qg "$r"); n2=$(qgp_runs "$r")
 case "$out1$out2" in *"exit=0"*"exit=0"*) c1=ok ;; *) c1=no ;; esac
 [ "$n1:$n2" = "1:1" ] && c2=ok || c2=no
@@ -2887,7 +2930,7 @@ case "$out1$out2" in *"exit=0"*"exit=0"*) c1=ok ;; *) c1=no ;; esac
 #      exits 128, and on main `| grep -q .` turned that into `gate_pass` — `{}`, exit 0, a red
 #      change unseen. Q2 of the spec: the stderr names the step, whatever the validators find.
 #      RED on main: exit 0.
-r=$(qgp_repo qgp-badspec)
+fixture r qgp_repo qgp-badspec
 printf -- '- Validators: sh -c "echo x >> ran.log; ! grep -q RED src.txt || { echo RAN-RED >&2; exit 1; }"\n- Source globs: :(globs)*.txt\n' > "$r/.steering/tech.md"
 echo RED >> "$r/src.txt"; out=$(run_qg "$r"); err=$(cat "$TMP/qerr")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
@@ -2900,7 +2943,7 @@ case "$err" in *"could not tell whether source changed"*"git ls-files failed"*) 
 #      main. A pass is recorded first, so the run below can only come from the file being seen:
 #      unseeded, the gate ran on AC4 alone and the case could not fail for its own reason (#297's
 #      review, HIGH). RED on main: exit 0. RED-CAPABLE under "drop `-o` from `git ls-files`".
-r=$(qgp_repo qgp-hideuntracked); ( cd "$r" && git config status.showUntrackedFiles no )
+fixture r qgp_repo qgp-hideuntracked; ( cd "$r" && git config status.showUntrackedFiles no )
 printf -- '- Validators: sh -c "echo x >> ran.log; ! grep -q RED *.txt || { echo RAN-RED >&2; exit 1; }"\n- Source globs: *.txt\n' > "$r/.steering/tech.md"
 run_qg "$r" >/dev/null; echo RED > "$r/new.txt"; out=$(run_qg "$r")
 case "$out" in *"exit=2"*) report "an untracked source file counts under status.showUntrackedFiles=no" ok ;;
@@ -2908,7 +2951,7 @@ case "$out" in *"exit=2"*) report "an untracked source file counts under status.
 
 # 246. #297 AC5 — a record that exists and cannot be read is not a record that matched: the gate
 #      runs, and says it could not read it. RED on main, which has no record and skips a clean tree.
-r=$(qgp_repo qgp-unreadrec); run_qg "$r" >/dev/null; rec="$r/.git/gate-sdd/quality-pass"
+fixture r qgp_repo qgp-unreadrec; run_qg "$r" >/dev/null; rec="$r/.git/gate-sdd/quality-pass"
 chmod 000 "$rec" 2>/dev/null
 if cat "$rec" >/dev/null 2>&1; then
   chmod 644 "$rec" 2>/dev/null
@@ -2926,7 +2969,7 @@ fi
 # 247. #297 AC5 — a pass that cannot be recorded costs the next turn a run, never a pass, and says
 #      so. The record's directory is read-only; both turns run, both pass. RED on main, which
 #      prints nothing and runs nothing on a clean tree.
-r=$(qgp_repo qgp-unwritable); mkdir -p "$r/.git/gate-sdd"; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
+fixture r qgp_repo qgp-unwritable; mkdir -p "$r/.git/gate-sdd"; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
 if ( : > "$r/.git/gate-sdd/probe" ) 2>/dev/null; then
   rm -f "$r/.git/gate-sdd/probe"; chmod 755 "$r/.git/gate-sdd" 2>/dev/null
   note_skip "qg/unwritable-record" "permissions not enforced here (running as root?)"
@@ -2944,7 +2987,7 @@ fi
 #      REMOVED — its directory made read-only after a pass, then a source edit — still runs, and
 #      says so; an index that cannot be read leaves the copy unmade, and runs, naming that step.
 #      RED on main, which keeps no record and reads `git status` rather than copying the index.
-r=$(qgp_repo qgp-unremovable); run_qg "$r" >/dev/null; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
+fixture r qgp_repo qgp-unremovable; run_qg "$r" >/dev/null; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
 if ( : > "$r/.git/gate-sdd/probe" ) 2>/dev/null; then
   rm -f "$r/.git/gate-sdd/probe"; chmod 755 "$r/.git/gate-sdd" 2>/dev/null
   note_skip "qg/unremovable-record" "permissions not enforced here (running as root?)"
@@ -2956,7 +2999,7 @@ else
   [ "$c1$c2" = okok ] && report "a pass record that cannot be removed runs the validators and says so" ok \
     || report "a pass record that cannot be removed runs the validators and says so" no "names=$c1 runs=$n"
 fi
-r=$(qgp_repo qgp-unreadindex); run_qg "$r" >/dev/null; echo two >> "$r/src.txt"
+fixture r qgp_repo qgp-unreadindex; run_qg "$r" >/dev/null; echo two >> "$r/src.txt"
 chmod 000 "$r/.git/index" 2>/dev/null
 if cat "$r/.git/index" >/dev/null 2>&1; then
   chmod 644 "$r/.git/index" 2>/dev/null
@@ -2976,7 +3019,7 @@ fi
 #      to the state that passed, so a record kept through the failure matched it and the gate
 #      skipped a tree that is still red — measured on #297's T2 commit, exit 0. RED-CAPABLE
 #      under "keep the record on failure" (drop the removal before the validators run).
-r=$(qgp_repo qgp-revert)
+fixture r qgp_repo qgp-revert
 printf -- '- Validators: sh -c "echo x >> ran.log; test ! -f bad.cfg && ! grep -q RED src.txt"\n- Source globs: *.txt\n' > "$r/.steering/tech.md"
 run_qg "$r" >/dev/null
 : > "$r/bad.cfg"; echo more >> "$r/src.txt"; ( cd "$r" && git commit -qm edit src.txt ) >/dev/null 2>&1
@@ -2992,7 +3035,7 @@ case "$out2" in *"exit=2"*) c2=ok ;; *) c2=no ;; esac
 #      time while the source stayed uncommitted, and staging it changed nothing it could see.
 #      A pass with `src.txt` modified, then an idle turn, then a turn that only `git add`s it:
 #      one run in all. RED on main: three runs.
-r=$(qgp_repo qgp-dirty-passed); echo two >> "$r/src.txt"; run_qg "$r" >/dev/null
+fixture r qgp_repo qgp-dirty-passed; echo two >> "$r/src.txt"; run_qg "$r" >/dev/null
 out1=$(run_qg "$r"); ( cd "$r" && git add src.txt ); out2=$(run_qg "$r"); n=$(qgp_runs "$r")
 case "$out1$out2" in *"exit=0"*"exit=0"*) c1=ok ;; *) c1=no ;; esac
 [ "$c1" = ok ] && [ "$n" = 1 ] && report "an uncommitted state that passed, idle and then staged, runs no validator again" ok \
@@ -3002,7 +3045,7 @@ case "$out1$out2" in *"exit=0"*"exit=0"*) c1=ok ;; *) c1=no ;; esac
 #      after them. The validator edits `src.txt` during its run, as a formatter would, and passes;
 #      the next turn end runs again, because the edit is one no validator saw. RED-CAPABLE under
 #      "record the fingerprint computed after the run": one run, then a skip.
-r=$(qgp_repo qgp-midrun)
+fixture r qgp_repo qgp-midrun
 printf -- '- Validators: sh -c "echo x >> ran.log; grep -q fmt src.txt || echo fmt >> src.txt"\n- Source globs: *.txt\n' > "$r/.steering/tech.md"
 run_qg "$r" >/dev/null; run_qg "$r" >/dev/null; n=$(qgp_runs "$r")
 [ "$n" = 2 ] && report "a source edit made while the validators run is not recorded as passed" ok \
@@ -3014,7 +3057,7 @@ run_qg "$r" >/dev/null; run_qg "$r" >/dev/null; n=$(qgp_runs "$r")
 #      same mtime matched on stat alone and kept its old blob id — a red tree passing. Made
 #      deterministic with `core.trustctime=false` and `touch -t`, which fake what a same-second
 #      edit does on its own. RED-CAPABLE under "`cp` without `-p`": measured.
-r=$(qgp_repo qgp-racy); t=202601010000
+fixture r qgp_repo qgp-racy; t=202601010000
 ( cd "$r" && git config core.trustctime false && touch -t $t src.txt && git add src.txt && touch -t $t .git/index ) >/dev/null 2>&1
 run_qg "$r" >/dev/null
 printf 'RED\n' > "$r/src.txt"; touch -t $t "$r/src.txt"; out=$(run_qg "$r")
@@ -3027,7 +3070,7 @@ case "$out" in *"exit=2"*) report "a same-size red edit at the index's own mtime
 #      and the plugin-root environment, which is #264's two environments — a by-hand run in the
 #      session's shell and the turn-end run must not vouch for each other. RED on main, which
 #      skips an unchanged clean tree every time.
-r=$(qgp_repo qgp-keys); run_qg "$r" >/dev/null
+fixture r qgp_repo qgp-keys; run_qg "$r" >/dev/null
 sed 's/^- Validators: \(.*\)$/- Validators: \1, true/' "$r/.steering/tech.md" > "$r/t" && mv "$r/t" "$r/.steering/tech.md"
 run_qg "$r" >/dev/null; n1=$(qgp_runs "$r")
 sed 's/^- Source globs: .*/- Source globs: :(glob)*.txt/' "$r/.steering/tech.md" > "$r/t" && mv "$r/t" "$r/.steering/tech.md"
@@ -3050,7 +3093,7 @@ echo '# changed' >> "$r/hooks/gate-lib.sh"
 #      the line comes back with the source unchanged, and the old pass matched a tree still red
 #      (#297's review, HIGH: measured exit 0). RED-CAPABLE under "remove the record inside the
 #      globs branch only".
-r=$(qgp_repo qgp-noglobs-fail)
+fixture r qgp_repo qgp-noglobs-fail
 printf -- '- Validators: sh -c "echo x >> ran.log; test ! -f bad.cfg"\n- Source globs: *.txt\n' > "$r/.steering/tech.md"
 run_qg "$r" >/dev/null
 printf -- '- Validators: sh -c "echo x >> ran.log; test ! -f bad.cfg"\n' > "$r/.steering/tech.md"; : > "$r/bad.cfg"
@@ -3066,7 +3109,7 @@ case "$out2" in *"exit=2"*) c2=ok ;; *) c2=no ;; esac
 #      always has: a project that has not said what source is gets no skip. RED-CAPABLE under
 #      "fingerprint the whole tree when the line is absent" (`[ -n "$globs" ]` -> `true`), which
 #      skips the second, unchanged turn.
-r=$(qgp_repo qgp-noglobs)
+fixture r qgp_repo qgp-noglobs
 printf -- '- Validators: sh -c "echo x >> ran.log"\n' > "$r/.steering/tech.md"
 run_qg "$r" >/dev/null; run_qg "$r" >/dev/null; n=$(qgp_runs "$r")
 [ "$n" = 2 ] && report "with no Source globs line the quality gate runs on every turn end" ok \
@@ -3088,7 +3131,7 @@ n=$(qgp_runs "$r")
 #      entry was stat-dirty, under the index lock a concurrent `git commit` needs. Here a source
 #      file is touched without changing (stat-dirty), another is edited, and one is untracked.
 #      Index bytes: RED on main. Objects: RED-CAPABLE under "drop `--info-only`".
-r=$(qgp_repo qgp-noindexwrite); echo two > "$r/b.txt"; qgp_commit "$r" b
+fixture r qgp_repo qgp-noindexwrite; echo two > "$r/b.txt"; qgp_commit "$r" b
 touch -t 202601010000 "$r/src.txt"; echo more >> "$r/b.txt"; echo new > "$r/c.txt"
 i1=$(cksum < "$r/.git/index"); o1=$( cd "$r" && git count-objects -v | sed -n 's/^count: //p' )
 run_qg "$r" >/dev/null
@@ -3101,7 +3144,7 @@ i2=$(cksum < "$r/.git/index"); o2=$( cd "$r" && git count-objects -v | sed -n 's
 # 256. #297 AC8 — the record is per worktree: a linked worktree of a checkout that passed has no
 #      record of its own, so its first turn end runs, and writes its record under its own git
 #      directory without touching the main checkout's. RED on main, which keeps no record.
-r=$(qgp_repo qgp-worktree); run_qg "$r" >/dev/null; rec1=$(cat "$r/.git/gate-sdd/quality-pass" 2>/dev/null)
+fixture r qgp_repo qgp-worktree; run_qg "$r" >/dev/null; rec1=$(cat "$r/.git/gate-sdd/quality-pass" 2>/dev/null)
 ( cd "$r" && git worktree add -q -b wt2 "$TMP/qgp-worktree-wt" ) >/dev/null 2>&1
 run_qg "$TMP/qgp-worktree-wt" >/dev/null; n=$(qgp_runs "$TMP/qgp-worktree-wt")
 [ -n "$rec1" ] && c1=ok || c1=no
@@ -3120,7 +3163,7 @@ run_qg "$TMP/qgp-worktree-wt" >/dev/null; n=$(qgp_runs "$TMP/qgp-worktree-wt")
 #      run the validators again. Sequenced by marker files, not sleeps, so the interleaving is the
 #      same on every run; every wait is bounded, so a fixture that cannot reach it fails here
 #      rather than hanging the suite. RED on main if the late pass is kept: C is `{}` with no run.
-r=$(qgp_repo qgp-race)
+fixture r qgp_repo qgp-race
 cat > "$r/check.sh" <<'EOF'
 echo x >> ran.log
 [ -f bad.cfg ] && exit 1
@@ -3149,7 +3192,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      now its own again, skips. The order-free half of case 340: no timing at all, so a change
 #      that skips on a record without asking the token goes red here first. RED on main, which
 #      keeps no token and skips the second turn end (runs=1).
-r=$(qgp_repo qgp-stale-writer); out1=$(run_qg "$r")
+fixture r qgp_repo qgp-stale-writer; out1=$(run_qg "$r")
 [ -n "$(sed -n 2p "$r/.git/gate-sdd/quality-pass" 2>/dev/null)" ] && c0=ok || c0=no   # run 1 recorded a writer, or the case proves nothing
 printf 'another-run\n' > "$r/.git/gate-sdd/quality-run"
 out2=$(run_qg "$r"); err2=$(cat "$TMP/qerr"); n2=$(qgp_runs "$r"); out3=$(run_qg "$r"); n3=$(qgp_runs "$r")
@@ -3163,7 +3206,7 @@ case "$err2" in *"another run has started or failed"*) c2=ok ;; *) c2=no ;; esac
 #      red; A fails. The next turn end must run, though B's record still matches the source and B
 #      was the latest run to start. A takes its role from `a.role`, which it removes, so B and the
 #      third run take the other branch. RED after T1, where a failure orders nothing: C skips.
-r=$(qgp_repo qgp-race-fail-after)
+fixture r qgp_repo qgp-race-fail-after
 cat > "$r/check.sh" <<'EOF'
 echo x >> ran.log
 if [ -f a.role ]; then
@@ -3191,7 +3234,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      still running, and B then passes. B's pass must not be recorded, so the next turn end runs.
 #      B checks the tree before `bad.cfg` exists and A after, so the two disagree about one source.
 #      RED after T1: the token still names B when B finishes, B records, and C skips.
-r=$(qgp_repo qgp-race-fail-during)
+fixture r qgp_repo qgp-race-fail-during
 cat > "$r/check.sh" <<'EOF'
 echo x >> ran.log
 if [ -f a.role ]; then
@@ -3228,7 +3271,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      with a 60 s one after A has read it, so B outlasts A's deadline without racing its own.
 #      RED after T1: nothing orders a failure, the parent's block finds no record to remove, the
 #      token still names B, B records, and C skips.
-r=$(qgp_repo qgp-race-fail-cutoff)
+fixture r qgp_repo qgp-race-fail-cutoff
 cat > "$r/check.sh" <<'EOF'
 echo x >> ran.log
 if [ -f a.role ]; then
@@ -3268,7 +3311,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      parent builds. Pins the parent's half of Design step 3, which 344 cannot, since there the
 #      child's half alone turns it green. RED after T1, and with the parent's token write
 #      removed: C skips.
-r=$(qgp_repo qgp-race-hang-cutoff)
+fixture r qgp_repo qgp-race-hang-cutoff
 cat > "$r/check.sh" <<'EOF'
 echo x >> ran.log
 if [ -f a.role ]; then
@@ -3306,7 +3349,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      `bad.cfg` turns the tree red; A's second fails and A finishes; then B passes. A's second
 #      failure came after B started, so B's pass must not stand. RED after T1, and with only the
 #      first failure written: the token names B again by then, B records, and C skips.
-r=$(qgp_repo qgp-race-second-fail)
+fixture r qgp_repo qgp-race-second-fail
 cat > "$r/v1.sh" <<'EOF'
 echo x >> ran.log
 if [ -f a.role ]; then rm -f a.role; : > a.in-v2; exit 1; fi
@@ -3346,7 +3389,7 @@ case "$out_c" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 #      start recorded. Every write — a run's start, a failed validator, and the parent's block at a
 #      cut-off — must leave the directory empty and record no pass, and the passing run must say
 #      the pass could not be recorded and why. RED after T2: the start drops a file into it.
-r=$(qgp_repo qgp-token-dir)
+fixture r qgp_repo qgp-token-dir
 printf 'echo x >> ran.log\n[ ! -f fail.cfg ] || exit 1\n[ ! -f hang.cfg ] || exec sleep 20\n' > "$r/check.sh"
 printf -- '- Validators: sh check.sh\n- Source globs: *.txt\n- Validator budget: 3\n' > "$r/.steering/tech.md"
 qd="$r/.git/gate-sdd/quality-run"; mkdir -p "$qd"
@@ -3368,7 +3411,7 @@ case "$err1" in *"could not be recorded"*".git/gate-sdd/quality-run"*"not a regu
 #      fixture's `mv` fails only on a last argument ending in /quality-pass. RED-CAPABLE under
 #      "the record write ignores mv's status", which neither names the failure nor removes its
 #      temp file (names=no left=yes).
-r=$(qgp_repo qgp-record-mv)
+fixture r qgp_repo qgp-record-mv
 mkdir -p "$TMP/qgp-mvfail"; printf '#!/bin/sh\nfor a; do :; done\ncase "$a" in */quality-pass) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v mv)" > "$TMP/qgp-mvfail/mv"; chmod +x "$TMP/qgp-mvfail/mv"
 out1=$( PATH="$TMP/qgp-mvfail:$PATH"; export PATH; run_qg "$r" ); err1=$(cat "$TMP/qerr")
 out2=$( PATH="$TMP/qgp-mvfail:$PATH"; export PATH; run_qg "$r" ); n=$(qgp_runs "$r")
@@ -3385,7 +3428,7 @@ case "$err1" in *"could not be recorded at"*"quality-pass, so the next turn end 
 #      on, naming the record it could not remove as qg_block does; then a run cut off at its
 #      deadline says the same in the parent's block. RED-CAPABLE under "ignore a token that
 #      cannot be written", which says none of it.
-r=$(qgp_repo qgp-token-stuck); run_qg "$r" >/dev/null; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
+fixture r qgp_repo qgp-token-stuck; run_qg "$r" >/dev/null; chmod 555 "$r/.git/gate-sdd" 2>/dev/null
 if ( : > "$r/.git/gate-sdd/probe" ) 2>/dev/null; then
   rm -f "$r/.git/gate-sdd/probe"; chmod 755 "$r/.git/gate-sdd" 2>/dev/null
   note_skip "qg/stuck-token" "permissions not enforced here (running as root?)"
@@ -3408,7 +3451,7 @@ fi
 #      and leaves no temp file; then a red run with the same `mv` cannot record its failure,
 #      blocks, and removes the token again. RED-CAPABLE under "a drop that does not remove":
 #      the token naming the first run survives (token=yes).
-r=$(qgp_repo qgp-token-mv); run_qg "$r" >/dev/null
+fixture r qgp_repo qgp-token-mv; run_qg "$r" >/dev/null
 mkdir -p "$TMP/qgp-mvtok"; printf '#!/bin/sh\nfor a; do :; done\ncase "$a" in */quality-run) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v mv)" > "$TMP/qgp-mvtok/mv"; chmod +x "$TMP/qgp-mvtok/mv"
 echo two >> "$r/src.txt"
 out1=$( PATH="$TMP/qgp-mvtok:$PATH"; export PATH; run_qg "$r" ); err1=$(cat "$TMP/qerr")
@@ -3467,7 +3510,7 @@ bs_assert() { # bs_assert <repo> <gate> <report name>
 
 # 156. A gate whose library is not there must block, rather than abort at the source line.
 for gate in $BS_GATES; do
-  r=$(bs_repo "bs-absent-${gate%.sh}"); rm -f "$r/hooks/gate-lib.sh"
+  fixture r bs_repo "bs-absent-${gate%.sh}"; rm -f "$r/hooks/gate-lib.sh"
   bs_assert "$r" "$gate" "$gate blocks when gate-lib.sh is absent"
 done
 
@@ -3475,7 +3518,7 @@ done
 #      sentence because it gets its own remedy — fix a mode, rather than re-copy the hooks.
 #      That is #39's finding one file along: the states are distinct where the answers are.
 for gate in $BS_GATES; do
-  r=$(bs_repo "bs-unreadable-${gate%.sh}")
+  fixture r bs_repo "bs-unreadable-${gate%.sh}"
   chmod 000 "$r/hooks/gate-lib.sh" 2>/dev/null
   if cat "$r/hooks/gate-lib.sh" >/dev/null 2>&1; then
     chmod 644 "$r/hooks/gate-lib.sh" 2>/dev/null
@@ -3492,7 +3535,7 @@ done
 #      the quality gate already carries for a library that PREDATES the shared reader is
 #      written `... || gate_block`, so in this state its own remedy is the missing function.
 for gate in $BS_GATES; do
-  r=$(bs_repo "bs-empty-${gate%.sh}"); : > "$r/hooks/gate-lib.sh"
+  fixture r bs_repo "bs-empty-${gate%.sh}"; : > "$r/hooks/gate-lib.sh"
   bs_assert "$r" "$gate" "$gate blocks when gate-lib.sh defines nothing"
 done
 
@@ -3896,7 +3939,7 @@ done
 #      variable of the other harness.
 gbh_res=''
 for gate in $BS_GATES; do
-  r=$(bs_repo "bs-marker-${gate%.sh}"); rm -f "$r/hooks/gate-lib.sh"
+  fixture r bs_repo "bs-marker-${gate%.sh}"; rm -f "$r/hooks/gate-lib.sh"
   out=$( GATE_SDD_HARNESS=claude-code ANTIGRAVITY_AGENT=1; export GATE_SDD_HARNESS ANTIGRAVITY_AGENT; run_bs "$r" "$gate" )
   case "$out" in *"exit=2"*) gbh_res="$gbh_res ok" ;; *) gbh_res="$gbh_res $gate/cc=$out" ;; esac
   out=$( GATE_SDD_HARNESS=antigravity CLAUDECODE=1; export GATE_SDD_HARNESS CLAUDECODE; run_bs "$r" "$gate" )
@@ -3944,14 +3987,14 @@ PY
 #      still blocks as before; the no-receipt arm still names waiting (#27). On main no block
 #      carries the paragraph.
 adr_res=''
-r=$(make_repo adr-norcpt 0)
-r2=$(make_repo adr-blocked 0)
+fixture r make_repo adr-norcpt 0
+fixture r2 make_repo adr-blocked 0
 printf 'reviewed_sha=%s\nverdict=BLOCKED\n' "$(cd "$r2" && git rev-parse HEAD)" > "$r2/.specs/9-feature/.review-receipt"
-r3=$(make_repo adr-stale 0)
+fixture r3 make_repo adr-stale 0
 printf 'reviewed_sha=%s\nverdict=CLEAN\n' "$(cd "$r3" && git rev-parse HEAD~1)" > "$r3/.specs/9-feature/.review-receipt"
-r4=$(make_repo adr-scan 1); park_spec "$r4" 12-parked 0
-q1=$(qg_repo adr-qgfail)                       # this section's qg_repo: a validator that fails
-q2=$(qg_repo adr-qgslow)
+fixture r4 make_repo adr-scan 1; park_spec "$r4" 12-parked 0
+fixture q1 qg_repo adr-qgfail                       # this section's qg_repo: a validator that fails
+fixture q2 qg_repo adr-qgslow
 printf -- '- Validators: sh -c "exec sleep 20"\n- Source globs: *.txt\n- Validator budget: 1\n' > "$q2/.steering/tech.md"
 for row in "norcpt $r review" "blocked $r2 review" "stale $r3 review" "scan $r4 review" "qgfail $q1 quality" "qgslow $q2 quality"; do
   set -- $row
@@ -3995,7 +4038,7 @@ done
 #      not run. The bootstrap-drift case above already holds the guard's output to gate_block's.
 adr_res=''
 for gate in $BS_GATES; do
-  r=$(bs_repo "adr-bs-${gate%.sh}"); rm -f "$r/hooks/gate-lib.sh"
+  fixture r bs_repo "adr-bs-${gate%.sh}"; rm -f "$r/hooks/gate-lib.sh"
   for h in claude-code:2 antigravity:0; do
     out=$( GATE_SDD_HARNESS=${h%:*}; export GATE_SDD_HARNESS; run_bs "$r" "$gate" )
     adr_res="$adr_res$(adr_check "$gate/${h%:*}" "$TMP/bsout" "$TMP/bserr" "${out#exit=}" "${h#*:}")"
@@ -4044,7 +4087,7 @@ run_pg_bare() { # run_pg_bare <fixture root> <gate> — run_pg outside Claude Co
 # 205. #256 AC1, AC7 — the plain case. A project with .steering/ and no settings entry: the
 #      wrapper execs the quality gate, which runs the validator from the project root, finds it
 #      failing, and blocks on both channels. RAN on stderr is the cwd proof.
-p=$(pg_repo pg-plain); out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-plain; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$(cat "$TMP/pgout")" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 case "$(cat "$TMP/pgerr")" in *RAN*) c3=ok ;; *) c3=no ;; esac
@@ -4055,7 +4098,7 @@ case "$(cat "$TMP/pgerr")" in *RAN*) c3=ok ;; *) c3=no ;; esac
 #      Claude Code session that inherited an Antigravity variable still blocks with exit 2. Every
 #      Claude Code project gets this by plugin update. On main the gate exits 0, which Claude Code
 #      reads as a pass.
-p=$(pg_repo pg-marker)
+fixture p pg_repo pg-marker
 out=$( ANTIGRAVITY_CONVERSATION_ID=inherited; export ANTIGRAVITY_CONVERSATION_ID; run_pg "$p" quality-gate.sh )
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$(cat "$TMP/pgerr")" in *RAN*) c2=ok ;; *) c2=no ;; esac
@@ -4066,7 +4109,7 @@ case "$(cat "$TMP/pgerr")" in *RAN*) c2=ok ;; *) c2=no ;; esac
 #      own .claude/settings.json runs its gates as `GATE_SDD_HARNESS=claude-code sh hooks/<gate>`, and
 #      the plugin's wrapper must still find the gate on that line and stand down, silent, or every
 #      gate here would run twice.
-p=$(pg_repo pg-sd-marker); mkdir -p "$p/project/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/hooks/"; harness_stubs "$p/project/hooks"
+fixture p pg_repo pg-sd-marker; mkdir -p "$p/project/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/hooks/"; harness_stubs "$p/project/hooks"
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"[ -f hooks/quality-gate.sh ] || exit 0; GATE_SDD_HARNESS=claude-code sh hooks/quality-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"
 out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
@@ -4076,7 +4119,7 @@ case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 
 # 206. #256 AC2 — no .steering/, no sound. All three gates, because the digest would otherwise
 #      print "## Repo facts" into every session of every project on the machine.
-p=$(pg_repo pg-nosteer); rm -rf "$p/project/.steering"; all=ok
+fixture p pg_repo pg-nosteer; rm -rf "$p/project/.steering"; all=ok
 for g in quality-gate.sh review-gate.sh steering-digest.sh; do
   out=$(run_pg "$p" "$g")
   case "$out" in *"exit=0"*) ;; *) all="no($g:$out)" ;; esac
@@ -4096,22 +4139,22 @@ done
 #          stand-down is per gate, not per event.
 sd='{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/quality-gate.sh"}]}]}}'
 with_copy() { mkdir -p "$1/project/.claude/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$1/project/.claude/hooks/"; harness_stubs "$1/project/.claude/hooks"; }
-p=$(pg_repo pg-sd-a); with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-a; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) a=ok ;; *) a="no($out)" ;; esac; [ -s "$TMP/pgerr" ] && a="no(stderr)"
-p=$(pg_repo pg-sd-b); with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-b; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) b=ok ;; *) b="no($out)" ;; esac; [ -s "$TMP/pgerr" ] && b="no(stderr)"
-p=$(pg_repo pg-sd-c); mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"; harness_stubs "$p/project/.claude/hooks"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-c; mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"; harness_stubs "$p/project/.claude/hooks"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) c=ok ;; *) c="no($out)" ;; esac
-p=$(pg_repo pg-sd-d); printf '%s\n' '{"hooks":{"PostToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"sh .claude/hooks/quality-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-d; printf '%s\n' '{"hooks":{"PostToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"sh .claude/hooks/quality-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) d=ok ;; *) d="no($out)" ;; esac
-p=$(pg_repo pg-sd-e); printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/review-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-e; printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/review-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) e=ok ;; *) e="no($out)" ;; esac
 #      (f) the gate's name NOT on a command line, and "Stop" belonging to another hook. Claude
 #          Code writes `"permissions": {"allow": ["Bash(sh .claude/hooks/quality-gate.sh:*)"]}`
 #          into settings.local.json when a by-hand run is approved with "don't ask again", and a
 #          Stop entry for a notification is the documented example. Two whole-file greps joined
 #          by nothing read that as the gate running under Stop. Review round 1's HIGH.
-p=$(pg_repo pg-sd-f); printf '%s\n' '{"permissions":{"allow":["Bash(sh .claude/hooks/quality-gate.sh:*)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"osascript -e \"display notification\""}]}]}}' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-f; printf '%s\n' '{"permissions":{"allow":["Bash(sh .claude/hooks/quality-gate.sh:*)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"osascript -e \"display notification\""}]}]}}' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) f=ok ;; *) f="no($out)" ;; esac
 #      (g) the entry every pre-0.23.0 project carries, with its copy gone: `[ -f
 #          .claude/hooks/quality-gate.sh ] || exit 0; sh .claude/hooks/quality-gate.sh` exits
@@ -4120,13 +4163,13 @@ case "$out" in *"exit=2"*) f=ok ;; *) f="no($out)" ;; esac
 #          ran. The entry is evidence only together with the file it names. Review round 2.
 #          Fixtures (a) and (b) therefore carry the copy on disk, as a migrated-in-place
 #          project does; (g) is (a) without it.
-p=$(pg_repo pg-sd-g); printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"[ -f .claude/hooks/quality-gate.sh ] || exit 0; sh .claude/hooks/quality-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
+fixture p pg_repo pg-sd-g; printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"[ -f .claude/hooks/quality-gate.sh ] || exit 0; sh .claude/hooks/quality-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) g=ok ;; *) g="no($out)" ;; esac
 #      (h) a file whose name ENDS in the gate's name without being it. A project's own
 #          `code-review-gate.sh`, on disk and run under Stop, is not a copy of review-gate.sh,
 #          and the review gate runs: `{}` on stdout, where a stand-down prints nothing. #256
 #          round 3's MEDIUM, #262 AC4.
-p=$(pg_repo pg-sd-h); mkdir -p "$p/project/.claude/hooks"; printf 'exit 0\n' > "$p/project/.claude/hooks/code-review-gate.sh"
+fixture p pg_repo pg-sd-h; mkdir -p "$p/project/.claude/hooks"; printf 'exit 0\n' > "$p/project/.claude/hooks/code-review-gate.sh"
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/code-review-gate.sh"}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" review-gate.sh)
 case "$(cat "$TMP/pgout")" in *'{}'*) h=ok ;; *) h="no($out, stood down)" ;; esac
 #      (i) a word holding a glob character is tested as written. Inside the entry's quotes
@@ -4134,7 +4177,7 @@ case "$(cat "$TMP/pgout")" in *'{}'*) h=ok ;; *) h="no($out, stood down)" ;; esa
 #          unquoted with expansion on, the wrapper matched it to the real copy and stood
 #          down. The wrapper's own split, which case 204's matcher does not reach (#256
 #          round 4), #262 AC5.
-p=$(pg_repo pg-sd-i); with_copy "$p"
+fixture p pg_repo pg-sd-i; with_copy "$p"
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh \".claude/hook?/quality-gate.sh\""}]}]}}' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) i=ok ;; *) i="no($out)" ;; esac
 #      (j) the entry names the copy by its absolute path — stand down: the path is tested as
@@ -4142,10 +4185,10 @@ case "$out" in *"exit=2"*) i=ok ;; *) i="no($out)" ;; esac
 #          review round 1).
 #      (k) the entry single-quotes the relative path — stand down: the quote is not part of
 #          the path (#262, review round 1).
-p=$(pg_repo pg-sd-j); with_copy "$p"
+fixture p pg_repo pg-sd-j; with_copy "$p"
 printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh %s/project/.claude/hooks/quality-gate.sh"}]}]}}\n' "$p" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) j=ok ;; *) j="no($out)" ;; esac; [ -s "$TMP/pgout" ] && j="no(printed)"
-p=$(pg_repo pg-sd-k); with_copy "$p"
+fixture p pg_repo pg-sd-k; with_copy "$p"
 printf '%s\n' "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"sh '.claude/hooks/quality-gate.sh'\"}]}]}}" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) k=ok ;; *) k="no($out)" ;; esac; [ -s "$TMP/pgout" ] && k="no(printed)"
 [ "$a$b$c$d$e$f$g$h$i$j$k" = "okokokokokokokokokokok" ] && report "plugin-gate stands down on a settings entry for the same gate and event, and on nothing less" ok \
@@ -4153,21 +4196,21 @@ case "$out" in *"exit=0"*) k=ok ;; *) k="no($out)" ;; esac; [ -s "$TMP/pgout" ] 
 
 # 208. #256 AC3 — the digest's event is SessionStart, not Stop. Named under SessionStart it
 #      stands down; named under Stop, where no digest runs, it prints the digest.
-p=$(pg_repo pg-dg-a); mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
+fixture p pg_repo pg-dg-a; mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
 printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"sh .claude/hooks/steering-digest.sh"}]}]}}' > "$p/project/.claude/settings.json"
 out=$(run_pg "$p" steering-digest.sh); case "$out" in *"exit=0"*) a=ok ;; *) a="no($out)" ;; esac; [ -s "$TMP/pgout" ] && a="no(printed)"
-p=$(pg_repo pg-dg-b); printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/steering-digest.sh"}]}]}}' > "$p/project/.claude/settings.json"
+fixture p pg_repo pg-dg-b; printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/steering-digest.sh"}]}]}}' > "$p/project/.claude/settings.json"
 out=$(run_pg "$p" steering-digest.sh); case "$(cat "$TMP/pgout")" in *"Repo facts"*) b=ok ;; *) b="no($out: $(head -c 80 "$TMP/pgout"))" ;; esac
 [ "$a$b" = "okok" ] && report "plugin-gate pairs the digest with SessionStart" ok \
   || report "plugin-gate pairs the digest with SessionStart" no "session-start=$a stop=$b"
 
 # 209. #256 — a broken install is loud. A gate the wrapper cannot find beside itself, and a name
 #      the wrapper does not run, both block with a remedy rather than exiting 0 or 127.
-p=$(pg_repo pg-missing); rm -f "$p/plugin/hooks/review-gate.sh"; out=$(run_pg "$p" review-gate.sh)
+fixture p pg_repo pg-missing; rm -f "$p/plugin/hooks/review-gate.sh"; out=$(run_pg "$p" review-gate.sh)
 case "$out" in *"exit=2"*) a=ok ;; *) a="no($out)" ;; esac
 case "$(cat "$TMP/pgout")" in *'"decision":"continue"'*) a2=ok ;; *) a2=no ;; esac
 case "$(cat "$TMP/pgerr")" in *"install"*) a3=ok ;; *) a3=no ;; esac
-p=$(pg_repo pg-badname); out=$(run_pg "$p" ../../etc/passwd)
+fixture p pg_repo pg-badname; out=$(run_pg "$p" ../../etc/passwd)
 case "$out" in *"exit=2"*) b=ok ;; *) b="no($out)" ;; esac
 out=$(run_pg "$p" ""); case "$out" in *"exit=2"*) b2=ok ;; *) b2="no($out)" ;; esac
 [ "$a$a2$a3$b$b2" = "okokokokok" ] && report "plugin-gate blocks on a gate it cannot find or does not run" ok \
@@ -4207,24 +4250,24 @@ each_spelling() { # each_spelling <fixture root> <exit=N> — prints each spelli
     [ "$2" = exit=0 ] && [ -s "$TMP/pgout" ] && printf '[%s: printed] ' "$_s"
   done
 }
-p=$(pg_repo pg-pd-a); with_copy "$p"; a=$(each_spelling "$p" exit=0); [ -z "$a" ] && a=ok || a="no($a)"
-p=$(pg_repo pg-pd-b); b=$(each_spelling "$p" exit=2); [ -z "$b" ] && b=ok || b="no($b)"
-p=$(pg_repo "pg pd space"); with_copy "$p"
+fixture p pg_repo pg-pd-a; with_copy "$p"; a=$(each_spelling "$p" exit=0); [ -z "$a" ] && a=ok || a="no($a)"
+fixture p pg_repo pg-pd-b; b=$(each_spelling "$p" exit=2); [ -z "$b" ] && b=ok || b="no($b)"
+fixture p pg_repo "pg pd space"; with_copy "$p"
 on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) c=ok ;; *) c="no(quoted: $out)" ;; esac; [ -s "$TMP/pgout" ] && c="no(quoted: printed)"
 on_event Stop 'sh $CLAUDE_PROJECT_DIR/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) ;; *) c="no(unquoted: $out)" ;; esac
-p=$(pg_repo pg-pd-d); with_copy "$p"
+fixture p pg_repo pg-pd-d; with_copy "$p"
 on_event Stop 'sh \"$OTHER_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.json"
 OTHER_DIR="$p/project"; export OTHER_DIR; out=$(run_pg "$p" quality-gate.sh); unset OTHER_DIR
 case "$out" in *"exit=2"*) d=ok ;; *) d="no($out)" ;; esac
-p=$(pg_repo pg-pd-e); with_copy "$p"
+fixture p pg_repo pg-pd-e; with_copy "$p"
 on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.json"; out=$(run_pg_bare "$p" quality-gate.sh)
 case "$out" in *"exit=2"*) e=ok ;; *) e="no($out)" ;; esac
-p=$(pg_repo pg-pd-f); mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
+fixture p pg_repo pg-pd-f; mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
 on_event SessionStart 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/steering-digest.sh' > "$p/project/.claude/settings.json"; out=$(run_pg "$p" steering-digest.sh)
 case "$out" in *"exit=0"*) f=ok ;; *) f="no($out)" ;; esac; [ -s "$TMP/pgout" ] && f="no(printed the digest)"
-p=$(pg_repo pg-pd-g); with_copy "$p"; g=
+fixture p pg_repo pg-pd-g; with_copy "$p"; g=
 for _s in "sh '\$CLAUDE_PROJECT_DIR/.claude/hooks/quality-gate.sh'" 'sh \\$CLAUDE_PROJECT_DIR/.claude/hooks/quality-gate.sh'; do
   on_event Stop "$_s" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh)
   case "$out" in *"exit=2"*) ;; *) g="$g[$_s: $out] " ;; esac
@@ -4259,22 +4302,22 @@ done
 #          never read it: the root whose local file a launch reads is CLAUDE_PROJECT_DIR's, not
 #          the start directory's. The gate runs (#262, review round 1).
 sub_copy() { mkdir -p "$1/project/sub/.claude/hooks"; cp "$ROOT/hooks/quality-gate.sh" "$ROOT/hooks/gate-lib.sh" "$1/project/sub/.claude/hooks/"; harness_stubs "$1/project/sub/.claude/hooks"; }
-p=$(pg_repo pg-sub-a); mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh sub)
+fixture p pg_repo pg-sub-a; mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh sub)
 case "$out" in *"exit=2"*) a=ok ;; *) a="no($out)" ;; esac
-p=$(pg_repo pg-sub-b); sub_copy "$p"; on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
+fixture p pg_repo pg-sub-b; sub_copy "$p"; on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
 case "$out" in *"exit=0"*) b=ok ;; *) b="no($out)" ;; esac; [ -s "$TMP/pgout" ] && b="no(printed)"
-p=$(pg_repo pg-sub-c); mkdir -p "$p/project/sub"; with_copy "$p"; on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
+fixture p pg_repo pg-sub-c; mkdir -p "$p/project/sub"; with_copy "$p"; on_event Stop 'sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh' > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
 case "$out" in *"exit=2"*) c=ok ;; *) c="no($out)" ;; esac
-p=$(pg_repo pg-sub-d); mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
+fixture p pg_repo pg-sub-d; mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.local.json"; out=$(run_pg "$p" quality-gate.sh sub)
 case "$out" in *"exit=2"*) d=ok ;; *) d="no($out)" ;; esac
-p=$(pg_repo pg-sub-e); sub_copy "$p"; printf '%s\n' "$sd" > "$p/project/sub/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh sub)
+fixture p pg_repo pg-sub-e; sub_copy "$p"; printf '%s\n' "$sd" > "$p/project/sub/.claude/settings.json"; out=$(run_pg "$p" quality-gate.sh sub)
 case "$out" in *"exit=0"*) e=ok ;; *) e="no($out)" ;; esac; [ -s "$TMP/pgout" ] && e="no(printed)"
-p=$(pg_repo pg-sub-f); with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg_bare "$p" quality-gate.sh)
+fixture p pg_repo pg-sub-f; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"; out=$(run_pg_bare "$p" quality-gate.sh)
 case "$out" in *"exit=0"*) f=ok ;; *) f="no($out)" ;; esac; [ -s "$TMP/pgout" ] && f="no(printed)"
-p=$(pg_repo pg-sub-g); mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"
+fixture p pg_repo pg-sub-g; mkdir -p "$p/project/sub"; with_copy "$p"; printf '%s\n' "$sd" > "$p/project/.claude/settings.json"
 out=$( cd "$p/project/sub" && CLAUDE_PROJECT_DIR="$p/project" CLAUDE_PLUGIN_ROOT="$p/plugin" sh "$p/plugin/hooks/plugin-gate.sh" quality-gate.sh >"$TMP/pgout" 2>"$TMP/pgerr" </dev/null; echo "exit=$?" )
 case "$out" in *"exit=2"*) g=ok ;; *) g="no($out)" ;; esac
-p=$(pg_repo pg-sub-h); q=$(pg_repo pg-sub-h-other); with_copy "$q"; printf '%s\n' "$sd" > "$q/project/.claude/settings.local.json"
+fixture p pg_repo pg-sub-h; fixture q pg_repo pg-sub-h-other; with_copy "$q"; printf '%s\n' "$sd" > "$q/project/.claude/settings.local.json"
 out=$( cd "$q/project" && CLAUDE_PROJECT_DIR="$p/project" CLAUDE_PLUGIN_ROOT="$p/plugin" sh "$p/plugin/hooks/plugin-gate.sh" quality-gate.sh >"$TMP/pgout" 2>"$TMP/pgerr" </dev/null; echo "exit=$?" )
 case "$out" in *"exit=2"*) h=ok ;; *) h="no($out)" ;; esac
 [ "$a$b$c$d$e$f$g$h" = "okokokokokokokok" ] && report "plugin-gate reads the settings a launch below the git root reads, and resolves from where it was launched" ok \
@@ -4396,7 +4439,7 @@ hf() { # hf <fixture> <launch dir> <hooks dir> [<CLAUDE_PROJECT_DIR>] — gate_h
   ( cd "$2" && { [ -z "${4-}" ] || CLAUDE_PROJECT_DIR=$4; }; . "$ROOT/hooks/gate-lib.sh"; gate_hook_files "$3" ) | hf_rel "$1"
 }
 root3=".agents/hooks.json .claude/settings.json .claude/settings.local.json "
-h=$(hf_repo hf-layouts); mkdir -p "$TMP/hf-plugin/hooks"
+fixture h hf_repo hf-layouts; mkdir -p "$TMP/hf-plugin/hooks"
 a=$(hf "$h" "$h" "$h/.claude/hooks" "$h"); [ "$a" = "$root3" ] && a=ok || a="no($a)"
 b=$(hf "$h" "$h/sub" "$h/sub/.claude/hooks" "$h/sub")
 [ "$b" = "${root3}sub/.claude/settings.json sub/.claude/settings.local.json " ] && b=ok || b="no($b)"
@@ -4432,7 +4475,7 @@ cc_sets() { # cc_sets <fixture> <launch dir> [<CLAUDE_PROJECT_DIR>] — "<wrappe
         _gate_launch_settings | hf_rel "$1" | tr ' ' '\n' | sort -u | tr '\n' ' ' )
   printf '%s=%s' "$_w" "$_l"
 }
-h=$(hf_repo hf-cc)
+fixture h hf_repo hf-cc
 case "$pg_block" in *'set --'*) c0=ok ;; *) c0="no(no stand-down block found in plugin-gate.sh)" ;; esac
 at=".claude/settings.json .claude/settings.local.json "
 below=".claude/settings.local.json sub/.claude/settings.json sub/.claude/settings.local.json "
@@ -5038,28 +5081,28 @@ t3_qg() { # t3_qg <repo> [<argument>...] — the gate in the foreground from <re
 # leftover 299, agents 300, standdown 301, kill0 302, usr1 303, termpid 304, nowalk 305 (run with
 # case 278's first `ps` shim, which exits 1), rundir 307 (run with TMPDIR at a directory of its own),
 # tie 309.
-r_cut=$(t3_repo cutoff "true, sh -c 'echo said before the sleep; exec sleep 20', touch never-ran.flag" '- Validator budget: 3')
-r_fail=$(t3_repo failfirst "sh -c 'echo failed early >&2; exit 1', sleep 20" '- Validator budget: 3')
-r_cc=$(t3_repo alone-cc "sleep 20" '- Validator budget: 2' '- Source globs: :(globs)*.txt')
-r_agy=$(t3_repo alone-agy "sleep 20" '- Validator budget: 2' '- Source globs: :(globs)*.txt')
-r_rec=$(t3_repo record "sh -c 'echo x >> ran.log'" '- Source globs: *.txt' '- Validator budget: 3')
+fixture r_cut t3_repo cutoff "true, sh -c 'echo said before the sleep; exec sleep 20', touch never-ran.flag" '- Validator budget: 3'
+fixture r_fail t3_repo failfirst "sh -c 'echo failed early >&2; exit 1', sleep 20" '- Validator budget: 3'
+fixture r_cc t3_repo alone-cc "sleep 20" '- Validator budget: 2' '- Source globs: :(globs)*.txt'
+fixture r_agy t3_repo alone-agy "sleep 20" '- Validator budget: 2' '- Source globs: :(globs)*.txt'
+fixture r_rec t3_repo record "sh -c 'echo x >> ran.log'" '- Source globs: *.txt' '- Validator budget: 3'
 # Case 298's `mv` hangs only once it has moved the record into place: its last argument ends in
 # /quality-pass. Since #331 the child also moves the start token, quality-run, into place before
 # its first validator, and a shim hanging on that one would cut the run off before it recorded
 # anything, which is not the state case 298 is about.
 mkdir -p "$t3d/mvshim"; printf '#!/bin/sh\n"%s" "$@" || exit\nfor a; do :; done\ncase "$a" in */quality-pass) exec sleep 20 ;; esac\n' "$(command -v mv)" > "$t3d/mvshim/mv"; chmod +x "$t3d/mvshim/mv"
-r_bg=$(t3_repo leftover "(sleep 20; echo late) &" '- Validator budget: 3')
-r_ag=$(t3_repo agents "sleep 20"); mkdir -p "$r_ag/.agents/hooks"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_ag/.agents/hooks/"; harness_stubs "$r_ag/.agents/hooks"
+fixture r_bg t3_repo leftover "(sleep 20; echo late) &" '- Validator budget: 3'
+fixture r_ag t3_repo agents "sleep 20"; mkdir -p "$r_ag/.agents/hooks"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_ag/.agents/hooks/"; harness_stubs "$r_ag/.agents/hooks"
 printf '%s\n' '{"gate-sdd":{"enabled":true,"Stop":[{"type":"command","command":"cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; [ -f .agents/hooks/quality-gate.sh ] || exit 0; sh .agents/hooks/quality-gate.sh","timeout":13}]}}' > "$r_ag/.agents/hooks.json"
-r_sd=$(t3_repo standdown "sleep 20"); mkdir -p "$r_sd/sub/.claude/hooks" "$r_sd/.claude"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_sd/sub/.claude/hooks/"; harness_stubs "$r_sd/sub/.claude/hooks"
+fixture r_sd t3_repo standdown "sleep 20"; mkdir -p "$r_sd/sub/.claude/hooks" "$r_sd/.claude"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_sd/sub/.claude/hooks/"; harness_stubs "$r_sd/sub/.claude/hooks"
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/quality-gate.sh","timeout":13}]}]}}' > "$r_sd/sub/.claude/settings.json"
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh .claude/hooks/quality-gate.sh","timeout":600}]}]}}' > "$r_sd/.claude/settings.json"
-r_k0=$(t3_repo kill0 "kill 0" '- Validator budget: 3')
-r_u1=$(t3_repo usr1 "kill -s USR1 0" '- Validator budget: 3')
-r_tp=$(t3_repo termpid "sh -c 'touch started.flag; exec sleep 20'" '- Validator budget: 3')
-r_nw=$(t3_repo nowalk "sleep 20" '- Validator budget: 2')
-r_rd=$(t3_repo rundir 'chmod 500 "$TMPDIR"/gate-sdd-run.*; sleep 20' '- Validator budget: 3'); mkdir -p "$t3d/rundir-tmp"
-r_tie=$(t3_repo tie "sleep 20" '- Validator budget: 3'); mkdir -p "$r_tie/.agents/hooks"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_tie/.agents/hooks/"; harness_stubs "$r_tie/.agents/hooks"
+fixture r_k0 t3_repo kill0 "kill 0" '- Validator budget: 3'
+fixture r_u1 t3_repo usr1 "kill -s USR1 0" '- Validator budget: 3'
+fixture r_tp t3_repo termpid "sh -c 'touch started.flag; exec sleep 20'" '- Validator budget: 3'
+fixture r_nw t3_repo nowalk "sleep 20" '- Validator budget: 2'
+fixture r_rd t3_repo rundir 'chmod 500 "$TMPDIR"/gate-sdd-run.*; sleep 20' '- Validator budget: 3'; mkdir -p "$t3d/rundir-tmp"
+fixture r_tie t3_repo tie "sleep 20" '- Validator budget: 3'; mkdir -p "$r_tie/.agents/hooks"; cp "$ROOT/hooks/gate-lib.sh" "$ROOT/hooks/quality-gate.sh" "$r_tie/.agents/hooks/"; harness_stubs "$r_tie/.agents/hooks"
 printf '%s\n' '{"gate-sdd":{"enabled":true,"Stop":[{"type":"command","command":"sh .agents/hooks/quality-gate.sh","timeout":13}]}}' > "$r_tie/.agents/hooks.json"
 
 # The batch, with the suite catching TERM and USR1 as case 277's canary does: a group-wide send
@@ -5090,7 +5133,7 @@ t3_run tie "$r_tie" .agents/hooks/quality-gate.sh & t3_jobs="$t3_jobs $!"
 #      Antigravity channel stdout is exactly `{}`. Each validator writes to a file of its own, so the
 #      child's stdout carries the verdict alone. RED-CAPABLE under "validators write to the child's
 #      stdout", where the verdict is not one line and the gate blocks a clean run.
-r=$(t3_repo chatty "sh -c 'echo to stdout; echo to stderr >&2'")
+fixture r t3_repo chatty "sh -c 'echo to stdout; echo to stderr >&2'"
 o1=$(t3_qg "$r"); out1=$(cat "$t3d/out")
 o2=$( ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT; t3_qg "$r" ); out2=$(cat "$t3d/out")
 [ "$o1$o2" = exit=0exit=0 ] && [ "$out1" = '{}' ] && [ "$out2" = '{}' ] \
@@ -5100,7 +5143,7 @@ o2=$( ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT; t3_qg "$r" ); out2=$(cat "$
 # 288. #304 AC11 — a validator still runs in a subshell of its own: its `cd` does not reach the
 #      next one, which looks for a file only the root holds. RED-CAPABLE under "run the validator
 #      in the child's own shell", where the second validator runs in sub/ and fails.
-r=$(t3_repo cdiso "cd sub, test -f at-root.flag"); mkdir -p "$r/sub"; : > "$r/at-root.flag"
+fixture r t3_repo cdiso "cd sub, test -f at-root.flag"; mkdir -p "$r/sub"; : > "$r/at-root.flag"
 o=$(t3_qg "$r")
 [ "$o" = exit=0 ] && report "a validator's cd does not reach the next validator" ok \
   || report "a validator's cd does not reach the next validator" no "$o $(head -c 200 "$t3d/err")"
@@ -5109,7 +5152,7 @@ o=$(t3_qg "$r")
 #      to run. A turn the source skip passes still passes; once the source changes, the block names
 #      the line, its value and the accepted range, and no validator ran. RED-CAPABLE under "block on
 #      the line in the parent", which blocks the skipped turn too.
-r=$(t3_repo badline "sh -c 'echo x >> ran.log'" '- Source globs: *.txt')
+fixture r t3_repo badline "sh -c 'echo x >> ran.log'" '- Source globs: *.txt'
 t3_qg "$r" >/dev/null; n0=$(qgp_runs "$r")
 printf -- '- Validator budget: 12s\n' >> "$r/.steering/tech.md"
 o1=$(t3_qg "$r"); n1=$(qgp_runs "$r")
@@ -5124,10 +5167,10 @@ case "$err" in *"Validator budget:' line"*"reads '12s'"*"from 1 to 590"*) m=ok ;
 #      left there, nor any temp file of the token's or the record's (#331). With that place
 #      blocked too (a file where its directory goes), the gate blocks, naming both. RED-CAPABLE
 #      under "block when the first mktemp fails", which blocks the first.
-r=$(t3_repo notmp "true" '- Source globs: *.txt')
+fixture r t3_repo notmp "true" '- Source globs: *.txt'
 o1=$( TMPDIR="$t3d/no-such-dir"; export TMPDIR; t3_qg "$r" ); out1=$(cat "$t3d/out")
 left=no; for f in "$r/.git/gate-sdd"/gate-sdd-run.* "$r/.git/gate-sdd"/quality-run.* "$r/.git/gate-sdd"/quality-pass.*; do [ -e "$f" ] && left=yes; done
-r2=$(t3_repo notmp2 "true"); : > "$r2/.git/gate-sdd"
+fixture r2 t3_repo notmp2 "true"; : > "$r2/.git/gate-sdd"
 o2=$( TMPDIR="$t3d/no-such-dir"; export TMPDIR; t3_qg "$r2" ); err2=$(cat "$t3d/err")
 case "$err2" in *"$t3d/no-such-dir"*".git/gate-sdd"*) m=ok ;; *) m=no ;; esac
 [ "$o1" = exit=0 ] && [ "$out1" = '{}' ] && [ -s "$r/.git/gate-sdd/quality-pass" ] && [ "$left" = no ] && [ "$o2" = exit=2 ] && [ "$m" = ok ] \
@@ -5138,7 +5181,7 @@ case "$err2" in *"$t3d/no-such-dir"*".git/gate-sdd"*) m=ok ;; *) m=no ;; esac
 #      gate's own, blocks on both channels and runs nothing: a hook entry cannot reach the body
 #      without its deadline. RED-CAPABLE under "the child takes --bounded at its word", which runs
 #      the validator unbounded.
-r=$(t3_repo handbounded "touch ran.flag")
+fixture r t3_repo handbounded "touch ran.flag"
 o1=$(t3_qg "$r" --bounded); out1=$(cat "$t3d/out")
 d=$(mktemp -d "$t3d/fake.XXXXXX"); echo 1 > "$d/pid"
 o2=$(t3_qg "$r" --bounded "$d")
@@ -5152,7 +5195,7 @@ case "$out1|$out3" in '{"decision":"continue","reason":"'*'|{"decision":"continu
 #      TMPDIR unusable, the run that once left `.out` in the project's root. The validator itself
 #      asks git for untracked files, so a file the gate put there while it ran is a failure too.
 #      RED-CAPABLE under "the second run dir is the working directory", not the git directory.
-r=$(t3_repo cleantree 'test -z "$(git status --porcelain --untracked-files=all)"')
+fixture r t3_repo cleantree 'test -z "$(git status --porcelain --untracked-files=all)"'
 o=$( TMPDIR="$t3d/no-such-dir"; export TMPDIR; t3_qg "$r" ); st=$(cd "$r" && git status --porcelain --untracked-files=all --ignored)
 [ "$o" = exit=0 ] && [ -z "$st" ] && report "the quality gate leaves no file in the work tree" ok \
   || report "the quality gate leaves no file in the work tree" no "$o left=[$st] err=$(head -c 200 "$t3d/err")"
@@ -5163,7 +5206,7 @@ o=$( TMPDIR="$t3d/no-such-dir"; export TMPDIR; t3_qg "$r" ); st=$(cd "$r" && git
 #      validator runs and passes.
 bad=""
 for fn in gate_validator_budget gate_hook_files gate_hook_timeout gate_bounded gate_replay; do
-  r=$(t3_repo "stale-$fn" "touch ran.flag")
+  fixture r t3_repo "stale-$fn" "touch ran.flag"
   python3 - "$r/hooks/gate-lib.sh" "$fn" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); src = p.read_text()
@@ -5340,7 +5383,7 @@ chmod -R u+rwx "$t3d/rundir-tmp" 2>/dev/null
 #      child, which no trap can catch, so there is no `end`, no `fired` and no `signalled`. The
 #      parent's last resort blocks, on both channels, naming the status. RED-CAPABLE under "the
 #      parent's fallback passes", which hands the harness `{}`.
-r=$(t3_repo noverdict 'kill -s KILL $$')
+fixture r t3_repo noverdict 'kill -s KILL $$'
 o1=$(t3_qg "$r"); err1=$(cat "$t3d/err"); out1=$(cat "$t3d/out")
 o2=$( ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT; t3_qg "$r" ); out2=$(cat "$t3d/out")
 bad=""
@@ -5415,17 +5458,17 @@ sed 's/^_gate_rg_ceiling=120$/_gate_rg_ceiling=13/' "$ROOT/hooks/gate-lib.sh" > 
 # (case 278's first `ps` shim), rg-rundir 324 (TMPDIR at a directory of its own). Every one but
 # rg-current stands on main and is slowed in the scan, at 2-slow, after 1-alpha has been found.
 for n in rg-scan rg-scan-agy rg-nowalk rg-rundir; do
-  r=$(t4_repo "$n"); t4_branches "$r" main; t4_copy "$r" .agents/hooks; t4_agy "$r" 13
+  fixture r t4_repo "$n"; t4_branches "$r" main; t4_copy "$r" .agents/hooks; t4_agy "$r" 13
 done
 t4_shim rg-scan "$t4_scan" 'sleep 20'
 t4_shim rg-scan-cc "$t4_scan" 'for f in "$TMPDIR"/gate-sdd-run.*/err; do echo "a line of the child'"'"'s own" >> "$f"; done; sleep 20'; mkdir -p "$t4d/scan-tmp"
-r=$(t4_repo rg-current); t4_branches "$r" 9-feature; t4_copy "$r" .claude/hooks
+fixture r t4_repo rg-current; t4_branches "$r" 9-feature; t4_copy "$r" .claude/hooks
 printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"sh \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/review-gate.sh","timeout":13}]}]}}' > "$r/.claude/settings.json"
 t4_shim rg-current '*" merge-base --is-ancestor HEAD "*' 'sleep 20'
-r=$(t4_repo rg-fixed); t4_branches "$r" main; t4_copy "$r" .agents/hooks "$t4d/gate-lib-13.sh"
-r=$(t4_repo rg-tie); t4_branches "$r" main; t4_copy "$r" .agents/hooks "$t4d/gate-lib-13.sh"; t4_agy "$r" 13
+fixture r t4_repo rg-fixed; t4_branches "$r" main; t4_copy "$r" .agents/hooks "$t4d/gate-lib-13.sh"
+fixture r t4_repo rg-tie; t4_branches "$r" main; t4_copy "$r" .agents/hooks "$t4d/gate-lib-13.sh"; t4_agy "$r" 13
 for n in rg-kill0 rg-usr1 rg-termpid; do
-  r=$(t4_repo "$n"); t4_branches "$r" main; t4_copy "$r" .agents/hooks; t4_agy "$r" 13
+  fixture r t4_repo "$n"; t4_branches "$r" main; t4_copy "$r" .agents/hooks; t4_agy "$r" 13
 done
 t4_shim rg-kill0 '*" for-each-ref "*' 'kill 0'
 t4_shim rg-usr1 '*" for-each-ref "*' 'kill -s USR1 0'
@@ -5433,7 +5476,7 @@ t4_shim rg-termpid '*" for-each-ref "*' "touch '$t4d/started.flag'; sleep 20"
 t4_shim rg-rundir "$t4_scan" 'chmod 500 "$TMPDIR"/gate-sdd-run.*; sleep 20'; mkdir -p "$t4d/rundir-tmp"
 # qg-ceil 326: the quality gate, its library's ceiling patched to 13, its line at that maximum of 3,
 # and no hook file naming it.
-r_qc=$(t3_repo qg-ceil "sleep 20" '- Validator budget: 3')
+fixture r_qc t3_repo qg-ceil "sleep 20" '- Validator budget: 3'
 sed 's/^_gate_qg_ceiling=600$/_gate_qg_ceiling=13/' "$ROOT/hooks/gate-lib.sh" > "$r_qc/hooks/gate-lib.sh"
 
 # The batch, with the suite catching TERM and USR1 as case 277's canary does: a group-wide send
@@ -5462,7 +5505,7 @@ t3_run qg-ceil "$r_qc" hooks/quality-gate.sh & t4_jobs="$t4_jobs $!"
 #      `fired` and no `signalled`. The parent's last resort blocks, on both channels, naming the
 #      status. RED on main, which has no child for the `git` to KILL and passes this repository.
 #      RED-CAPABLE under "the parent's fallback passes", which hands the harness `{}`.
-r=$(t4_repo rg-noverdict)
+fixture r t4_repo rg-noverdict
 t4_shim rg-noverdict '*" rev-parse --git-dir "*' 'case "$(ps -o args= -p "$PPID")" in *--bounded*) kill -s KILL "$PPID" ;; esac'
 o1=$( PATH="$t4d/rg-noverdict.shim:$PATH"; export PATH; t4_rg "$r" ); err1=$(cat "$t4d/err"); out1=$(cat "$t4d/out")
 o2=$( PATH="$t4d/rg-noverdict.shim:$PATH"; ANTIGRAVITY_AGENT=1; export PATH ANTIGRAVITY_AGENT; t4_rg "$r" ); out2=$(cat "$t4d/out")
@@ -5477,10 +5520,10 @@ case "$o2:$out2" in 'exit=0:{"decision":"continue","reason":"Review gate: its ch
 #      directory that does not exist, it is made under the git directory instead and the gate
 #      still decides, leaving nothing there; with that place blocked too (a file where its directory
 #      goes), the gate blocks, naming both. RED-CAPABLE under "block when the first mktemp fails".
-r=$(t4_repo rg-notmp)
+fixture r t4_repo rg-notmp
 o1=$( TMPDIR="$t4d/no-such-dir"; export TMPDIR; t4_rg "$r" ); out1=$(cat "$t4d/out")
 left=no; for f in "$r/.git/gate-sdd"/gate-sdd-run.*; do [ -e "$f" ] && left=yes; done
-r2=$(t4_repo rg-notmp2); : > "$r2/.git/gate-sdd"
+fixture r2 t4_repo rg-notmp2; : > "$r2/.git/gate-sdd"
 o2=$( TMPDIR="$t4d/no-such-dir"; export TMPDIR; t4_rg "$r2" ); err2=$(cat "$t4d/err")
 case "$err2" in "Review gate: "*"$t4d/no-such-dir"*".git/gate-sdd"*) m=ok ;; *) m=no ;; esac
 [ "$o1" = exit=0 ] && [ "$out1" = '{}' ] && [ -d "$r/.git/gate-sdd" ] && [ "$left" = no ] && [ "$o2" = exit=2 ] && [ "$m" = ok ] \
@@ -5491,7 +5534,7 @@ case "$err2" in "Review gate: "*"$t4d/no-such-dir"*".git/gate-sdd"*) m=ok ;; *) 
 #      gate's own, blocks on both channels: a hook entry cannot reach the body without its
 #      deadline. On a repository whose other branch holds unreviewed work, so the body's own block
 #      is a different sentence. RED-CAPABLE under "the child takes --bounded at its word".
-r=$(t4_repo rg-handbounded); t4_branches "$r" main
+fixture r t4_repo rg-handbounded; t4_branches "$r" main
 o1=$(t4_rg "$r" --bounded); out1=$(cat "$t4d/out"); err1=$(cat "$t4d/err")
 d=$(mktemp -d "$t4d/fake.XXXXXX"); echo 1 > "$d/pid"
 o2=$(t4_rg "$r" --bounded "$d"); err2=$(cat "$t4d/err")
@@ -5505,7 +5548,7 @@ case "$out1|$out3|$err1|$err2" in '{"decision":"continue","reason":"Review gate:
 #      unusable, so its run dir falls back. Its `git` records the work tree's status from inside
 #      the check, since the run dir is gone by the time the gate exits. RED-CAPABLE under "the
 #      second run dir is the working directory".
-r=$(t4_repo rg-cleantree)
+fixture r t4_repo rg-cleantree
 t4_shim rg-cleantree '*" for-each-ref "*' "\"$t4git\" status --porcelain --untracked-files=all --ignored >> '$t4d/cleantree.status'"
 o=$( PATH="$t4d/rg-cleantree.shim:$PATH"; TMPDIR="$t4d/no-such-dir"; export PATH TMPDIR; t4_rg "$r" ); st=$(cd "$r" && git status --porcelain --untracked-files=all --ignored)
 [ "$o" = exit=0 ] && [ -e "$t4d/cleantree.status" ] && [ ! -s "$t4d/cleantree.status" ] && [ -z "$st" ] \
@@ -5518,7 +5561,7 @@ o=$( PATH="$t4d/rg-cleantree.shim:$PATH"; TMPDIR="$t4d/no-such-dir"; export PATH
 #      the bound reads as the ceiling and the gate passes.
 bad=""
 for fn in gate_hook_files gate_hook_timeout gate_bounded gate_replay; do
-  r=$(t4_repo "rg-stale-$fn")
+  fixture r t4_repo "rg-stale-$fn"
   python3 - "$r/hooks/gate-lib.sh" "$fn" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); src = p.read_text()
@@ -5749,7 +5792,7 @@ run_locks() { ( cd "$1" && python3 assets/check-locks.py 2>"$TMP/lerr"; echo "ex
 # .claude/agents/<r>/rules-lock.json took reviewers/ out of scope entirely — silently. The
 # second half of this case is the one that matters: a clean exit proves nothing unless a
 # real drift in the directory that was dropped still fails.
-r=$(lock_repo lk-union); add_project_reviewer "$r" proj
+fixture r lock_repo lk-union; add_project_reviewer "$r" proj
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 printf '\n- **FAKE-1** an unpinned rule nobody agreed to.\n' >> "$r/reviewers/shipped/rules/s.md"
@@ -5763,7 +5806,7 @@ case "$out2" in *"exit=1"*) c2=ok ;; *) c2=no ;; esac
 # The state that made #16 invisible. A lock with empty vendored/derived hashes nothing, so
 # `checked` stayed 0 and 0 was reported through the success path — identical output to a
 # run that verified everything and found no drift.
-r=$(lock_repo lk-empty)
+fixture r lock_repo lk-empty
 printf '{"version":1,"vendored":{},"derived":{}}\n' > "$r/reviewers/shipped/rules-lock.json"
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -5776,7 +5819,7 @@ case "$err" in *"verified no files"*) c2=ok ;; *) c2=no ;; esac
 # Legitimate: a project may install the guard before its first reviewer exists. Failing here
 # would hand it a red build it could only fix by deleting the guard, which is how a guard
 # gets deleted. The requirement is that its message cannot be mistaken for having checked.
-r=$(lock_repo lk-none); rm -f "$r/reviewers/shipped/rules-lock.json"
+fixture r lock_repo lk-none; rm -f "$r/reviewers/shipped/rules-lock.json"
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *"no rulebooks are pinned"*) c2=ok ;; *) c2=no ;; esac
@@ -5790,7 +5833,7 @@ case "$out" in *"match their locks"*) c3=no ;; *) c3=ok ;; esac
 # files in place, so a union that re-pinned every lock it walked past would silently accept
 # drift in reviewers nobody touched — turning "re-pin after a deliberate edit" into "accept
 # whatever is on disk", which is the guard agreeing with anything it is shown.
-r=$(lock_repo lk-update); add_project_reviewer "$r" proj
+fixture r lock_repo lk-update; add_project_reviewer "$r" proj
 before=$(_sha "$r/.claude/agents/proj/rules-lock.json")
 printf '\n- **S-2** a deliberate new rule.\n' >> "$r/reviewers/shipped/rules/s.md"
 ( cd "$r" && python3 assets/check-locks.py --update >/dev/null 2>&1 )
@@ -5810,7 +5853,7 @@ case "$out" in *"exit=0"*) c2=ok ;; *) c2=no ;; esac # the edited one was re-pin
 #
 # Skipped when the chmod does not actually deny access (running as root, or a filesystem
 # without POSIX permissions). A case that cannot fail is worse than no case.
-r=$(lock_repo lk-unreadable); add_project_reviewer "$r" proj
+fixture r lock_repo lk-unreadable; add_project_reviewer "$r" proj
 chmod 000 "$r/reviewers/shipped" 2>/dev/null
 if cat "$r/reviewers/shipped/rules-lock.json" >/dev/null 2>&1; then
   chmod 755 "$r/reviewers/shipped" 2>/dev/null
@@ -5837,7 +5880,7 @@ fi
 # rows — one Tier cell bare, one in backticks — and a Mechanical M-1 the rulebook must not need,
 # and a pinned project rulebook defining P-1 as a bolded item and P-2 as a heading.
 contract_repo() {
-  r=$(lock_repo "$1"); mkdir -p "$r/.steering" "$r/docs"
+  fixture r lock_repo "$1"; mkdir -p "$r/.steering" "$r/docs"
   printf -- '- Reviewer: proj\n- Docs: docs/\n' > "$r/.steering/tech.md"
   cat > "$r/docs/CONTRACT.md" <<'EOF'
 # Development contract
@@ -5862,7 +5905,7 @@ cite_rule() { printf '| %s | another rule | Judgment | HIGH | rulebook |\n' "$2"
 #
 # Runs first, as case 36 and case 51 do: every failure below is only evidence if this
 # fixture, unchanged, passes. It also pins that a Mechanical row is not asked of the rulebook.
-r=$(contract_repo ct-control)
+fixture r contract_repo ct-control
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *"2 Judgment rule id(s)"*) c2=ok ;; *) c2=no ;; esac
@@ -5871,7 +5914,7 @@ case "$out" in *"2 Judgment rule id(s)"*) c2=ok ;; *) c2=no ;; esac
 
 # 227. A Judgment id the rulebook does not carry fails, naming the id, the contract and the
 # rulebook directory. The exact state #84 leaves behind.
-r=$(contract_repo ct-missing); cite_rule "$r" P-3
+fixture r contract_repo ct-missing; cite_rule "$r" P-3
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"P-3"*) c2=ok ;; *) c2=no ;; esac
@@ -5883,7 +5926,7 @@ case "$err" in *".claude/agents/proj"*) c4=ok ;; *) c4=no ;; esac
 # 228. A mention is not a definition. A rulebook that says "unlike P-3" in prose carries no
 # rule P-3, and matching on any occurrence would pass the stripped path on any rulebook that
 # happens to cross-reference the missing ids.
-r=$(contract_repo ct-mention); cite_rule "$r" P-3
+fixture r contract_repo ct-mention; cite_rule "$r" P-3
 printf '\nUnlike P-3, this rule is about something else.\n' >> "$r/.claude/agents/proj/rules/p.md"
 write_lock "$r/.claude/agents/proj" rules/p.md
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
@@ -5894,7 +5937,7 @@ case "$err" in *"P-3"*) c2=ok ;; *) c2=no ;; esac
 
 # 229. `P-10` does not define `P-1`. A prefix match would let a rulebook with ten rules carry
 # every single-digit id it never wrote.
-r=$(contract_repo ct-prefix)
+fixture r contract_repo ct-prefix
 printf '# rules\n- **P-10** a tenth rule.\n\n## P-2 — a second rule\n' > "$r/.claude/agents/proj/rules/p.md"
 write_lock "$r/.claude/agents/proj" rules/p.md
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
@@ -5907,7 +5950,7 @@ case "$err" in *"P-2"*) c3=no ;; *) c3=ok ;; esac
 # 230. The stripped path: the contract cites rules and the reviewer it names has no rulebook
 # anywhere. #76 observed this; with no rulebook directory there is nothing to compare, and a
 # guard that read that as nothing to report would be exiting 0 where it could not do its job.
-r=$(lock_repo ct-stripped); mkdir -p "$r/.steering" "$r/docs"
+fixture r lock_repo ct-stripped; mkdir -p "$r/.steering" "$r/docs"
 printf -- '- Reviewer: proj\n' > "$r/.steering/tech.md"
 printf '| id | Rule | Tier |\n| :-- | :-- | :-- |\n| P-1 | a rule | Judgment |\n' > "$r/docs/CONTRACT.md"
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
@@ -5919,7 +5962,7 @@ case "$err" in *"no rulebook"*) c3=ok ;; *) c3=no ;; esac
 
 # 231. Every copy is checked, not the first. A dual-target project holds the reviewer twice,
 # and either copy can be the reference one `init` put back.
-r=$(contract_repo ct-dual); d="$r/.agents/agents/proj"; mkdir -p "$d/rules"
+fixture r contract_repo ct-dual; d="$r/.agents/agents/proj"; mkdir -p "$d/rules"
 printf '# rules\n- **P-1** a project rule.\n' > "$d/rules/p.md"; write_lock "$d" rules/p.md
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -5929,7 +5972,7 @@ case "$err" in *"P-2"*) c3=ok ;; *) c3=no ;; esac
   || report "each copy of a dual-target reviewer must carry the contract's ids" no "exit=$c1 dir=$c2 id=$c3 [$err]"
 
 # 232. Judgment rows and no `- Reviewer:` line: the contract names an enforcer nobody can find.
-r=$(contract_repo ct-noreviewer); printf -- '- Docs: docs/\n' > "$r/.steering/tech.md"
+fixture r contract_repo ct-noreviewer; printf -- '- Docs: docs/\n' > "$r/.steering/tech.md"
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"- Reviewer:"*) c2=ok ;; *) c2=no ;; esac
@@ -5938,7 +5981,7 @@ case "$err" in *"- Reviewer:"*) c2=ok ;; *) c2=no ;; esac
 
 # 233. No contract: nothing is cited, so the lock half alone decides, and nothing fails on a
 # document `init` never asked the project to write.
-r=$(contract_repo ct-nocontract); mv "$r/docs/CONTRACT.md" "$r/docs/NOT-A-CONTRACT.md"
+fixture r contract_repo ct-nocontract; mv "$r/docs/CONTRACT.md" "$r/docs/NOT-A-CONTRACT.md"
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *"match their locks"*) c2=ok ;; *) c2=no ;; esac
@@ -5950,7 +5993,7 @@ case "$out" in *"no docs/CONTRACT.md"*) c3=ok ;; *) c3=no ;; esac
 # half still decides the exit — failing would leave a multi-repo project no way to keep the
 # lock guard — and the output says the contract was not checked, so the pass is not mistaken
 # for one that looked.
-r=$(contract_repo ct-remote); cite_rule "$r" P-3
+fixture r contract_repo ct-remote; cite_rule "$r" P-3
 printf -- '- Reviewer: proj\n- Docs: https://example.invalid/docs\n' > "$r/.steering/tech.md"
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
@@ -5961,7 +6004,7 @@ case "$out" in *"not checked"*) c2=ok ;; *) c2=no ;; esac
 # 235. A combined tier is still a Judgment row. #84's own acceptance run met a real contract
 # with five `Mechanical + Judgment` rows — a rule linted AND judged — and a guard matching the
 # whole cell counted ten of its fifteen ids and checked nothing about the other five.
-r=$(contract_repo ct-combined)
+fixture r contract_repo ct-combined
 printf '| P-4 | linted and judged | Mechanical + Judgment | HIGH | lint and rulebook |\n' >> "$r/docs/CONTRACT.md"
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -5973,7 +6016,7 @@ case "$err" in *"P-4"*) c2=ok ;; *) c2=no ;; esac
 # rulebook at all must still pass. Without the branch, a minimum-mode project whose contract is
 # all Mechanical and Narrative falls into the no-rulebook error and is blocked for a rule it
 # never wrote. The missing rulebook is what makes this case fail if the branch goes.
-r=$(lock_repo ct-nojudgment); mkdir -p "$r/.steering" "$r/docs"
+fixture r lock_repo ct-nojudgment; mkdir -p "$r/.steering" "$r/docs"
 printf -- '- Reviewer: proj\n' > "$r/.steering/tech.md"
 printf '| id | Rule | Tier |\n| :-- | :-- | :-- |\n| M-1 | a linted rule | Mechanical |\n| N-1 | context | Narrative |\n' > "$r/docs/CONTRACT.md"
 out=$(run_locks "$r")
@@ -5984,7 +6027,7 @@ case "$out" in *"cites no Judgment rule id"*) c2=ok ;; *) c2=no ;; esac
 
 # 237. A contract with no table carrying both `id` and `Tier` headers was not read, and must
 # not say it cites no Judgment id — that is "did not look" reported as "found nothing".
-r=$(contract_repo ct-notable)
+fixture r contract_repo ct-notable
 printf '# Development contract\n\n| Rule id | Rule | Tier (see above) |\n| :-- | :-- | :-- |\n| P-9 | a rule | Judgment |\n' > "$r/docs/CONTRACT.md"
 out=$(run_locks "$r")
 case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
@@ -5995,7 +6038,7 @@ case "$out" in *"cites no Judgment rule id"*) c3=no ;; *) c3=ok ;; esac
 
 # 238. An absolute `- Docs:` path is read like a relative one, not a traceback: `init` offers
 # a path outside the repository for a shared documentation checkout.
-r=$(contract_repo ct-absdocs); cite_rule "$r" P-3
+fixture r contract_repo ct-absdocs; cite_rule "$r" P-3
 printf -- '- Reviewer: proj\n- Docs: %s/docs\n' "$r" > "$r/.steering/tech.md"
 out=$(run_locks "$r"); err=$(cat "$TMP/lerr")
 case "$out" in *"exit=1"*) c1=ok ;; *) c1=no ;; esac
@@ -6011,7 +6054,7 @@ case "$err" in *"Traceback"*) c3=no ;; *) c3=ok ;; esac
 # independence, which is why the field is recorded rather than inferred. Today the gate
 # ignores the field entirely; this case exists so that stays deliberate rather than
 # accidental when the gate is eventually taught to read it (#25).
-r=$(make_repo legacy-receipt 0)
+fixture r make_repo legacy-receipt 0
 ( cd "$r" && printf 'reviewed_sha=%s\nreviewer=test-reviewer\nverdict=CLEAN\nblockers=0\nhigh=0\nreviewed_at=2026-01-01T00:00:00Z\n' "$(git rev-parse HEAD)" > .specs/9-feature/.review-receipt ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "a receipt without reviewed_by still clears the gate" ok ;;
@@ -6023,7 +6066,7 @@ case "$out" in *"exit=0"*) report "a receipt without reviewed_by still clears th
 # refusing CLEAN on a self-review before init guarantees a spawnable reviewer would block
 # every new project's first implement. This case pins the CURRENT contract so that changing
 # it is a deliberate act with a failing test, not a quiet tightening.
-r=$(make_repo inline-receipt 0)
+fixture r make_repo inline-receipt 0
 ( cd "$r" && printf 'reviewed_sha=%s\nreviewer=test-reviewer\nverdict=CLEAN\nblockers=0\nhigh=0\nreviewed_at=2026-01-01T00:00:00Z\nreviewed_by=inline\n' "$(git rev-parse HEAD)" > .specs/9-feature/.review-receipt ) >/dev/null 2>&1
 out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "reviewed_by=inline is recorded, not gated (see #25)" ok ;;
@@ -6037,7 +6080,7 @@ case "$out" in *"exit=0"*) report "reviewed_by=inline is recorded, not gated (se
 # tool calls, so waiting is possible — the failure was emitting a final message between checks,
 # each of which ended the turn and re-armed the gate. This message does not fix that; it stops
 # the message misleading about what to do while the reviewer runs.
-r=$(make_repo waiting-msg 0)
+fixture r make_repo waiting-msg 0
 out=$(run_gate "$r"); err=$(cat "$TMP/err")
 case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$err" in *"already running"*) c2=ok ;; *) c2=no ;; esac
@@ -6078,7 +6121,7 @@ anchor_repo() {
 run_anchors() { ( cd "$1" && sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" ) }
 
 # 23. A bolded anchor is present and unparseable -> fail, naming anchor and file.
-r=$(anchor_repo anc-bold '- **Owns: gates never fail open.**')
+fixture r anchor_repo anc-bold '- **Owns: gates never fail open.**'
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"Owns"*) c2=ok ;; *) c2=no ;; esac
@@ -6090,10 +6133,10 @@ case "$err" in *"product.md"*) c3=ok ;; *) c3=no ;; esac
 #
 # Absence is legitimate — a project may have no `Docs` line at all — so failing on it would
 # fire on a configuration the harness supports, which is how a guard earns being deleted.
-r=$(anchor_repo anc-ok '- Owns: gates never fail open.')
+fixture r anchor_repo anc-ok '- Owns: gates never fail open.'
 out=$(run_anchors "$r")
 [ "$out" = "0" ] && c1=ok || c1=no
-r=$(anchor_repo anc-absent '')          # no Owns line at all
+fixture r anchor_repo anc-absent ''          # no Owns line at all
 out=$(run_anchors "$r")
 [ "$out" = "0" ] && c2=ok || c2=no
 [ "$c1$c2" = "okok" ] && report "a readable anchor passes and an absent one is not a failure" ok \
@@ -6104,7 +6147,7 @@ out=$(run_anchors "$r")
 # AC7, and the reason it is a criterion: locating gate-lib.sh is the problem that produced
 # #16, and this script ships into every project. A guard that reports success because it
 # could not find its own dependency is the exact bug it exists to prevent.
-r=$(anchor_repo anc-nolib '- **Owns: bolded.**')
+fixture r anchor_repo anc-nolib '- **Owns: bolded.**'
 rm -f "$r/hooks/gate-lib.sh"
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = "1" ] && c1=ok || c1=no
@@ -6119,7 +6162,7 @@ case "$err" in *"cannot find gate-lib.sh"*) c2=ok ;; *) c2=no ;; esac
 # was to an undefined function and the anchor silently vanished — the exact failure #34 is
 # about, reintroduced by #34's own fix. The case-list diff could not catch it because the
 # suite had nothing to say about this hook.
-r=$(anchor_repo dg-anchor '- Owns: gates never fail open')
+fixture r anchor_repo dg-anchor '- Owns: gates never fail open'
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
 case "$(cat "$TMP/dgout")" in *"owns gates never fail open"*) c1=ok ;; *) c1=no ;; esac
@@ -6133,7 +6176,7 @@ case "$(cat "$TMP/dgout")" in *"owns gates never fail open"*) c1=ok ;; *) c1=no 
 # so sloppy that ordinary prose trips it. Unanchored, `Docs *:` matched "docs:" inside this
 # repo's own commit-convention paragraph, so deleting a legitimately optional `- Docs:` line
 # would have failed the guard while pointing at prose. There was no case for that.
-r=$(anchor_repo anc-prose '- Owns: gates never fail open')
+fixture r anchor_repo anc-prose '- Owns: gates never fail open'
 printf -- '- Validators: true\n- Reviewer: r\n\nConventional commits — `feat:`, `docs:`, `chore:` — imperative.\n' > "$r/.steering/tech.md"
 out=$(run_anchors "$r")
 [ "$out" = "0" ] && report "prose containing an anchor key does not false-block" ok \
@@ -6144,7 +6187,7 @@ out=$(run_anchors "$r")
 # #16's exact shape, in the guard whose own AC7 exists because of #16. Exit 0 is right — the
 # guard may be installed before init writes steering — but a success-shaped sentence
 # is a sentence that cannot be told apart from a real verification.
-r=$(anchor_repo anc-nosteering ''); rm -rf "$r/.steering"
+fixture r anchor_repo anc-nosteering ''; rm -rf "$r/.steering"
 out=$(run_anchors "$r")
 o=$( cd "$r" && sh assets/check-steering-anchors.sh 2>/dev/null )
 [ "$out" = "0" ] && c1=ok || c1=no
@@ -6158,7 +6201,7 @@ case "$o" in *"anchor(s) resolved"*) c3=no ;; *) c3=ok ;; esac   # the wording t
 # init copies this asset into projects whose gate-lib.sh may be older. Without this the script
 # fails closed — correct — while reporting every correctly written anchor as unparseable, which
 # sends the author to edit steering that is fine. A guard with a wrong diagnosis gets removed.
-r=$(anchor_repo anc-stalelib '- Owns: x')
+fixture r anchor_repo anc-stalelib '- Owns: x'
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1], "hooks", "gate-lib.sh").read_text()  # the fixture's own copy, not cwd's
@@ -6178,7 +6221,7 @@ case "$err" in *"predates the shared reader"*) c2=ok ;; *) c2=no ;; esac
 # is unguarded: `- **Target: full**` yields nothing, `check-document-set.py` sees no target and
 # falls back to the generic wording, and the operator's answer is silently discarded. That is
 # #34 exactly, reached through the line added to prevent a different silent discard.
-r=$(anchor_repo anc-tgt-bold '- Owns: x')
+fixture r anchor_repo anc-tgt-bold '- Owns: x'
 printf -- '- **Target: full**\n' >> "$r/.steering/tech.md"
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = "1" ] && c1=ok || c1=no
@@ -6187,13 +6230,13 @@ case "$err" in *"tech.md"*) c3=ok ;; *) c3=no ;; esac
 
 # Correctly written passes — otherwise "bolded fails" is satisfiable by a row that rejects the
 # key outright, and every project writing the line properly would be blocked by it.
-r=$(anchor_repo anc-tgt-ok '- Owns: x')
+fixture r anchor_repo anc-tgt-ok '- Owns: x'
 printf -- '- Target: full\n' >> "$r/.steering/tech.md"
 out=$(run_anchors "$r"); [ "$out" = "0" ] && c4=ok || c4=no
 
 # Absent stays legitimate. The line is optional by design — it is meaningless outside the
 # bootstrap window — and a guard that demanded it would fire on every settled project.
-r=$(anchor_repo anc-tgt-absent '- Owns: x')
+fixture r anchor_repo anc-tgt-absent '- Owns: x'
 out=$(run_anchors "$r"); [ "$out" = "0" ] && c5=ok || c5=no
 
 [ "$c1$c2$c3$c4$c5" = "okokokokok" ] \
@@ -6244,7 +6287,7 @@ else report "every anchor a hook reads is covered by the ANCHORS table" no "unco
 # branch fire, and the gate exit 0 having run nothing. A fail-open introduced by the change
 # that centralised the reader — and the asset already guarded itself against the same skew,
 # which made the gate the unguarded half and the one whose failure is silent.
-r=$(qg_repo qg-stalelib)
+fixture r qg_repo qg-stalelib
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1], "hooks", "gate-lib.sh").read_text()
@@ -6269,7 +6312,7 @@ case "$err" in *"predates the shared steering reader"*) c2=ok ;; *) c2=no ;; esa
 #
 # Skipped where chmod does not actually deny access (root, or a filesystem without POSIX
 # permissions). A case that cannot fail is worse than no case.
-r=$(anchor_repo anc-unreadable '- Owns: x')
+fixture r anchor_repo anc-unreadable '- Owns: x'
 chmod 000 "$r/.steering/product.md" 2>/dev/null
 if cat "$r/.steering/product.md" >/dev/null 2>&1; then
   chmod 644 "$r/.steering/product.md" 2>/dev/null
@@ -6293,7 +6336,7 @@ run_anchors_out() { ( cd "$1" && sh assets/check-steering-anchors.sh >"$TMP/aout
 # buried by volume; it has got worse since, because `- Mode:` and `- Target:` joined the table
 # after it was filed. Case 32 cannot see this — product.md carries one anchor, so its block is
 # correct by accident. #39.
-r=$(anchor_repo anc-unread-once '- Owns: x')
+fixture r anchor_repo anc-unread-once '- Owns: x'
 chmod 000 "$r/.steering/tech.md" 2>/dev/null
 if cat "$r/.steering/tech.md" >/dev/null 2>&1; then
   chmod 644 "$r/.steering/tech.md" 2>/dev/null
@@ -6322,7 +6365,7 @@ fi
 # The second half is what stops the fix being "fail whenever present is 0": an ABSENT
 # .steering/ stays silent and green, because this asset may legitimately be installed before
 # init writes steering. Both halves or neither.
-r=$(anchor_repo anc-unreach '- Owns: x')
+fixture r anchor_repo anc-unreach '- Owns: x'
 chmod 000 "$r/.steering" 2>/dev/null
 if cat "$r/.steering/tech.md" >/dev/null 2>&1; then
   chmod 755 "$r/.steering" 2>/dev/null
@@ -6336,7 +6379,7 @@ else
   n=$(grep -c "never reached" "$TMP/aerr")
   [ "$n" -eq 1 ] && c4=ok || c4=no
 
-  r=$(anchor_repo anc-absent-steering '- Owns: x'); rm -rf "$r/.steering"
+  fixture r anchor_repo anc-absent-steering '- Owns: x'; rm -rf "$r/.steering"
   out=$(run_anchors_out "$r")
   [ "$out" = "0" ] && c5=ok || c5=no
   case "$(cat "$TMP/aout")" in *"nothing was checked"*) c6=ok ;; *) c6=no ;; esac
@@ -6352,7 +6395,7 @@ fi
 # The digest has no blocking channel, so it cannot be made loud — but omitting Owns,
 # Validators and Reviewer while printing "not found" to stderr is #34's symptom reintroduced
 # by #34's fix. A visible line in the digest is the right register for a hook that cannot block.
-r=$(anchor_repo dg-stalelib '- Owns: x')
+fixture r anchor_repo dg-stalelib '- Owns: x'
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
@@ -6383,29 +6426,31 @@ case "$(cat "$TMP/dgout")" in *"degraded"*) c1=ok ;; *) c1=no ;; esac
 #      migrated project is told what to set rather than told to re-copy a file that should not
 #      exist.
 lib_elsewhere() { # lib_elsewhere <name> — a directory holding only the plugin's gate-lib.sh
-  mkdir -p "$TMP/$1/hooks" && cp "$ROOT/hooks/gate-lib.sh" "$TMP/$1/hooks/" && echo "$TMP/$1"
+  mkdir -p "$TMP/$1/hooks"
+  cp "$ROOT/hooks/gate-lib.sh" "$TMP/$1/hooks/"
+  echo "$TMP/$1"
 }
-L=$(lib_elsewhere lib-plugin)
-r=$(anchor_repo anc-env-var '- Owns: x'); rm -f "$r/hooks/gate-lib.sh"
+fixture L lib_elsewhere lib-plugin
+fixture r anchor_repo anc-env-var '- Owns: x'; rm -f "$r/hooks/gate-lib.sh"
 out=$( cd "$r" && GATE_SDD_HOOKS="$L/hooks" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 [ "$out" = "0" ] && a=ok || a="no(exit=$out: $(head -c 120 "$TMP/aerr"))"
-r=$(anchor_repo anc-plugin-root '- Owns: x'); rm -f "$r/hooks/gate-lib.sh"
+fixture r anchor_repo anc-plugin-root '- Owns: x'; rm -f "$r/hooks/gate-lib.sh"
 out=$( cd "$r" && CLAUDE_PLUGIN_ROOT="$L" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 [ "$out" = "0" ] && b=ok || b="no(exit=$out: $(head -c 120 "$TMP/aerr"))"
-r=$(anchor_repo anc-nowhere '- Owns: x'); rm -f "$r/hooks/gate-lib.sh"
+fixture r anchor_repo anc-nowhere '- Owns: x'; rm -f "$r/hooks/gate-lib.sh"
 out=$( cd "$r" && env -u GATE_SDD_HOOKS -u CLAUDE_PLUGIN_ROOT sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" ); err=$(cat "$TMP/aerr")
 [ "$out" = "1" ] && c=ok || c="no(exit=$out)"
 case "$err" in *GATE_SDD_HOOKS*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *CLAUDE_PLUGIN_ROOT*) c3=ok ;; *) c3=no ;; esac
 # The pin: a copy beside the check wins over a plugin root whose library is broken.
-B=$(lib_elsewhere lib-broken); : > "$B/hooks/gate-lib.sh"
-r=$(anchor_repo anc-local-wins '- Owns: x')
+fixture B lib_elsewhere lib-broken; : > "$B/hooks/gate-lib.sh"
+fixture r anchor_repo anc-local-wins '- Owns: x'
 out=$( cd "$r" && CLAUDE_PLUGIN_ROOT="$B" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 [ "$out" = "0" ] && d=ok || d="no(exit=$out: $(head -c 120 "$TMP/aerr"))"
 # The variable set and pointing at a directory with no library is an answer that is wrong, not
 # an answer that is missing: it fails naming the path, rather than reading whatever copy is
 # beside the check while the workflow says it reads the plugin. Review round 1's LOW.
-r=$(anchor_repo anc-env-wrong '- Owns: x')
+fixture r anchor_repo anc-env-wrong '- Owns: x'
 out=$( cd "$r" && GATE_SDD_HOOKS="$TMP/no-such-dir/hooks" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" ); err=$(cat "$TMP/aerr")
 [ "$out" = "1" ] && e=ok || e="no(exit=$out)"
 case "$err" in *"no-such-dir"*) e2=ok ;; *) e2=no ;; esac
@@ -6416,21 +6461,21 @@ case "$err" in *"no-such-dir"*) e2=ok ;; *) e2=no ;; esac
 #      where `init` has the workflow check the plugin out and set GATE_SDD_HOOKS. The branch
 #      under test is `main`, which carries no spec, so a found library answers exit 0 and says
 #      so; a library not found is exit 1 before any branch is examined.
-r=$(uw_repo uw-env-var); rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
+fixture r uw_repo uw-env-var; rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
 out=$( cd "$r" && GATE_SDD_HOOKS="$L/hooks" sh scripts/check-unreviewed-work.sh main "$tip" 2>"$TMP/uwerr"; echo "exit=$?" )
 case "$out" in *"exit=0"*) a=ok ;; *) a="no($out: $(head -c 120 "$TMP/uwerr"))" ;; esac
-r=$(uw_repo uw-plugin-root); rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
+fixture r uw_repo uw-plugin-root; rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
 out=$( cd "$r" && CLAUDE_PLUGIN_ROOT="$L" sh scripts/check-unreviewed-work.sh main "$tip" 2>"$TMP/uwerr"; echo "exit=$?" )
 case "$out" in *"exit=0"*) b=ok ;; *) b="no($out: $(head -c 120 "$TMP/uwerr"))" ;; esac
-r=$(uw_repo uw-nowhere); rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
+fixture r uw_repo uw-nowhere; rm -f "$r/hooks/gate-lib.sh"; tip=$(git -C "$r" rev-parse main)
 out=$( cd "$r" && env -u GATE_SDD_HOOKS -u CLAUDE_PLUGIN_ROOT sh scripts/check-unreviewed-work.sh main "$tip" 2>"$TMP/uwerr"; echo "exit=$?" ); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=1"*) c=ok ;; *) c="no($out)" ;; esac
 case "$err" in *GATE_SDD_HOOKS*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *CLAUDE_PLUGIN_ROOT*) c3=ok ;; *) c3=no ;; esac
-r=$(uw_repo uw-local-wins); tip=$(git -C "$r" rev-parse main)
+fixture r uw_repo uw-local-wins; tip=$(git -C "$r" rev-parse main)
 out=$( cd "$r" && CLAUDE_PLUGIN_ROOT="$B" sh scripts/check-unreviewed-work.sh main "$tip" 2>"$TMP/uwerr"; echo "exit=$?" )
 case "$out" in *"exit=0"*) d=ok ;; *) d="no($out: $(head -c 120 "$TMP/uwerr"))" ;; esac
-r=$(uw_repo uw-env-wrong); tip=$(git -C "$r" rev-parse main)
+fixture r uw_repo uw-env-wrong; tip=$(git -C "$r" rev-parse main)
 out=$( cd "$r" && GATE_SDD_HOOKS="$TMP/no-such-dir/hooks" sh scripts/check-unreviewed-work.sh main "$tip" 2>"$TMP/uwerr"; echo "exit=$?" ); err=$(cat "$TMP/uwerr")
 case "$out" in *"exit=1"*) e=ok ;; *) e="no($out)" ;; esac
 case "$err" in *"no-such-dir"*) e2=ok ;; *) e2=no ;; esac
@@ -6451,20 +6496,20 @@ case "$err" in *"no-such-dir"*) e2=ok ;; *) e2=no ;; esac
 #      (e) nothing set, no copy — exit 1, naming the new place beside the five old ones;
 #      (f) the same error says what to do outside a Claude Code session, where nothing sets it.
 anc_218() { # anc_218 <name> <env assignments...> — runs the anchor check in a fixture with no copy
-  _n=$1; shift; _r=$(anchor_repo "$_n" '- Owns: x'); rm -f "$_r/hooks/gate-lib.sh"
+  _n=$1; shift; fixture _r anchor_repo "$_n" '- Owns: x'; rm -f "$_r/hooks/gate-lib.sh"
   ( cd "$_r" && env "$@" sh assets/check-steering-anchors.sh >/dev/null 2>"$TMP/aerr"; printf '%s' "$?" )
 }
 uw_218() { # uw_218 <name> <env assignments...> — the same for check-unreviewed-work.sh, on main
-  _n=$1; shift; _r=$(uw_repo "$_n"); rm -f "$_r/hooks/gate-lib.sh"; _t=$(git -C "$_r" rev-parse main)
+  _n=$1; shift; fixture _r uw_repo "$_n"; rm -f "$_r/hooks/gate-lib.sh"; _t=$(git -C "$_r" rev-parse main)
   ( cd "$_r" && env "$@" sh scripts/check-unreviewed-work.sh main "$_t" >/dev/null 2>"$TMP/uwerr"; printf '%s' "$?" )
 }
 for chk in anc uw; do
   [ "$chk" = anc ] && errf="$TMP/aerr" || errf="$TMP/uwerr"
   out=$("${chk}_218" "$chk-218-a" GATE_SDD_PLUGIN_ROOT="$L"); [ "$out" = 0 ] && a=ok || a="no(exit=$out: $(head -c 120 "$errf"))"
   # (b) keeps its copy: the fixture is built again without the rm.
-  if [ "$chk" = anc ]; then _r=$(anchor_repo "$chk-218-b" '- Owns: x')
+  if [ "$chk" = anc ]; then fixture _r anchor_repo "$chk-218-b" '- Owns: x'
     out=$( cd "$_r" && GATE_SDD_PLUGIN_ROOT="$B" sh assets/check-steering-anchors.sh >/dev/null 2>"$errf"; printf '%s' "$?" )
-  else _r=$(uw_repo "$chk-218-b"); _t=$(git -C "$_r" rev-parse main)
+  else fixture _r uw_repo "$chk-218-b"; _t=$(git -C "$_r" rev-parse main)
     out=$( cd "$_r" && GATE_SDD_PLUGIN_ROOT="$B" sh scripts/check-unreviewed-work.sh main "$_t" >/dev/null 2>"$errf"; printf '%s' "$?" )
   fi
   [ "$out" = 0 ] && b=ok || b="no(exit=$out: $(head -c 120 "$errf"))"
@@ -6492,7 +6537,7 @@ done
 # the git root's untracked local file, wherever the library came from. So these fixtures are under
 # `git init`, and a hook file counts once `git add` has run.
 anc_git() { # anc_git <name> [<extra tech.md line>] — anchor_repo under `git init`, nothing tracked yet
-  _r=$(anchor_repo "$1" '- Owns: x')
+  fixture _r anchor_repo "$1" '- Owns: x'
   [ -n "${2:-}" ] && printf '%s\n' "$2" >> "$_r/.steering/tech.md"
   git -C "$_r" init -q >/dev/null 2>&1
   echo "$_r"
@@ -6507,7 +6552,7 @@ agy_stop() { # agy_stop <quality timeout> <review timeout> — an .agents/hooks.
 #      loop's empty-value test".
 bad=""
 for v in 12s 591; do
-  r=$(anc_git "anc-vb-$v" "- Validator budget: $v"); git -C "$r" add -A
+  fixture r anc_git "anc-vb-$v" "- Validator budget: $v"; git -C "$r" add -A
   out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
   [ "$out" = 1 ] || bad="$bad[$v: exit=$out] "
   case "$err" in *"reads '$v'"*"from 1 to 590"*) ;; *) bad="$bad[$v: no value or range: $(printf '%s' "$err" | head -c 200)] " ;; esac
@@ -6520,7 +6565,7 @@ done
 #      its timeout and the line. It still fails with GATE_SDD_HOOKS pointing at a plugin checkout
 #      with no hook file of its own, and the fixture's copy removed, which is CI's shape. RED-CAPABLE
 #      under "take the file set from the library's directory".
-r=$(anc_git anc-vb-agy '- Validator budget: 300'); mkdir -p "$r/.agents"; agy_stop 180 30 > "$r/.agents/hooks.json"; git -C "$r" add -A
+fixture r anc_git anc-vb-agy '- Validator budget: 300'; mkdir -p "$r/.agents"; agy_stop 180 30 > "$r/.agents/hooks.json"; git -C "$r" add -A
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = 1 ] && a=ok || a="no(exit=$out)"
 case "$err" in *".agents/hooks.json"*'"timeout" of 180'*"300"*) a2=ok ;; *) a2="no($(printf '%s' "$err" | head -c 300))" ;; esac
@@ -6536,11 +6581,11 @@ case "$err" in *".agents/hooks.json"*) b2=ok ;; *) b2="no($(printf '%s' "$err" |
 #      depth. And the root's `.claude/settings.local.json`, which is untracked by design, at 100 with
 #      no tracked file at all. RED-CAPABLE under "read the root's files only" and under "read tracked
 #      files only".
-r=$(anc_git anc-vb-sub '- Validator budget: 300'); mkdir -p "$r/sub/.claude"; ht_stop 100 30 > "$r/sub/.claude/settings.json"; git -C "$r" add -A
+fixture r anc_git anc-vb-sub '- Validator budget: 300'; mkdir -p "$r/sub/.claude"; ht_stop 100 30 > "$r/sub/.claude/settings.json"; git -C "$r" add -A
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = 1 ] && a=ok || a="no(exit=$out)"
 case "$err" in *"sub/.claude/settings.json"*'"timeout" of 100'*) a2=ok ;; *) a2="no($(printf '%s' "$err" | head -c 300))" ;; esac
-r=$(anc_git anc-vb-local '- Validator budget: 300'); git -C "$r" add -A; mkdir -p "$r/.claude"; ht_stop 100 30 > "$r/.claude/settings.local.json"
+fixture r anc_git anc-vb-local '- Validator budget: 300'; git -C "$r" add -A; mkdir -p "$r/.claude"; ht_stop 100 30 > "$r/.claude/settings.local.json"
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 [ "$out" = 1 ] && b=ok || b="no(exit=$out)"
 case "$err" in *".claude/settings.local.json"*) b2=ok ;; *) b2="no($(printf '%s' "$err" | head -c 300))" ;; esac
@@ -6554,12 +6599,12 @@ case "$err" in *".claude/settings.local.json"*) b2=ok ;; *) b2="no($(printf '%s'
 #      not skipped. RED-CAPABLE under "read tracked files only" and under "list them without -z".
 bad=""
 for f in .claude/settings.json .agents/hooks.json; do
-  r=$(anc_git "anc-untracked-${f%%/*}" '- Validator budget: 300'); git -C "$r" add -A; mkdir -p "$r/${f%/*}"
+  fixture r anc_git "anc-untracked-${f%%/*}" '- Validator budget: 300'; git -C "$r" add -A; mkdir -p "$r/${f%/*}"
   case "$f" in .agents/*) agy_stop 180 30 ;; *) ht_stop 180 30 ;; esac > "$r/$f"
   out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
   case "$out:$err" in "1:"*"$f"*'"timeout" of 180'*) ;; *) bad="$bad[untracked $f: exit=$out $(printf '%s' "$err" | head -c 200)] " ;; esac
 done
-r=$(anc_git anc-quoted '- Validator budget: 300'); mkdir -p "$r/q\"d/.claude"; ht_stop 100 30 > "$r/q\"d/.claude/settings.json"; git -C "$r" add -A
+fixture r anc_git anc-quoted '- Validator budget: 300'; mkdir -p "$r/q\"d/.claude"; ht_stop 100 30 > "$r/q\"d/.claude/settings.json"; git -C "$r" add -A
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 case "$out:$err" in "1:"*'q"d/.claude/settings.json'*) ;; *) bad="$bad[quoted path: exit=$out $(printf '%s' "$err" | head -c 200)] " ;; esac
 [ -z "$bad" ] && report "the anchor check reads the root's hook files tracked or not, and a path git would quote" ok \
@@ -6569,7 +6614,7 @@ case "$out:$err" in "1:"*'q"d/.claude/settings.json'*) ;; *) bad="$bad[quoted pa
 #      `g[x]/.claude/settings.json` at 100 beside `gx/.claude/settings.json` at 600, a split with
 #      globbing on turns the first into the second, and the 100 s file goes unchecked. RED-CAPABLE
 #      under "split the file list without set -f", which passes a line of 300.
-r=$(anc_git anc-glob '- Validator budget: 300'); mkdir -p "$r/g[x]/.claude" "$r/gx/.claude"
+fixture r anc_git anc-glob '- Validator budget: 300'; mkdir -p "$r/g[x]/.claude" "$r/gx/.claude"
 ht_stop 100 30 > "$r/g[x]/.claude/settings.json"; ht_stop 600 120 > "$r/gx/.claude/settings.json"; git -C "$r" add -A
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 case "$out:$err" in "1:"*'g[x]/.claude/settings.json'*'"timeout" of 100'*) a=ok ;; *) a="no(exit=$out: $(printf '%s' "$err" | head -c 200))" ;; esac
@@ -6582,7 +6627,7 @@ case "$out:$err" in "1:"*'g[x]/.claude/settings.json'*'"timeout" of 100'*) a=ok 
 #      "skip a file that does not parse" and under "ask for the quality gate only".
 bad=""
 for k in parse notime review; do
-  r=$(anc_git "anc-hf-$k"); mkdir -p "$r/.agents"
+  fixture r anc_git "anc-hf-$k"; mkdir -p "$r/.agents"
   case $k in
     parse) printf '{"gate-sdd":{"Stop":[\n' > "$r/.agents/hooks.json"; want="does not parse" ;;
     notime) printf '%s\n' '{"gate-sdd":{"Stop":[{"type":"command","command":"sh .agents/hooks/quality-gate.sh"}]}}' > "$r/.agents/hooks.json"; want='no integer "timeout"' ;;
@@ -6602,7 +6647,7 @@ done
 #      "check gate_steering_read alone", where the call fails as an unknown command.
 bad=""
 for fn in gate_validator_budget gate_hook_timeout; do
-  r=$(anc_git "anc-stale-$fn" '- Validator budget: 300'); git -C "$r" add -A
+  fixture r anc_git "anc-stale-$fn" '- Validator budget: 300'; git -C "$r" add -A
   python3 - "$r/hooks/gate-lib.sh" "$fn" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); fn = sys.argv[2]
@@ -6620,7 +6665,7 @@ done
 # 332. #304 AC10 — a stand-down `.claude/settings.json` at the shipped 600/120 with a line of 300
 #      passes: the file allows 590. RED-CAPABLE under "compare against the default, not the file",
 #      which reads 300 as over 170.
-r=$(anc_git anc-vb-600 '- Validator budget: 300'); mkdir -p "$r/.claude"; ht_stop 600 120 > "$r/.claude/settings.json"; git -C "$r" add -A
+fixture r anc_git anc-vb-600 '- Validator budget: 300'; mkdir -p "$r/.claude"; ht_stop 600 120 > "$r/.claude/settings.json"; git -C "$r" add -A
 out=$(run_anchors "$r")
 [ "$out" = 0 ] && report "the anchor check passes a budget line a 600 s hook file can honour" ok \
   || report "the anchor check passes a budget line a 600 s hook file can honour" no "exit=$out: $(head -c 300 "$TMP/aerr")"
@@ -6629,9 +6674,9 @@ out=$(run_anchors "$r")
 #      their ceilings. The same outside any git repository, where the working directory stands in
 #      for the root (AC9): with nothing there it passes, and an `.agents/hooks.json` at 180 there
 #      fails. RED-CAPABLE under "fail when no hook file exists" and under "read nothing outside git".
-r=$(anc_git anc-vb-none '- Validator budget: 300'); git -C "$r" add -A
+fixture r anc_git anc-vb-none '- Validator budget: 300'; git -C "$r" add -A
 out=$(run_anchors "$r"); [ "$out" = 0 ] && a=ok || a="no(exit=$out: $(head -c 200 "$TMP/aerr"))"
-r=$(anchor_repo anc-vb-nogit '- Owns: x'); printf -- '- Validator budget: 300\n' >> "$r/.steering/tech.md"
+fixture r anchor_repo anc-vb-nogit '- Owns: x'; printf -- '- Validator budget: 300\n' >> "$r/.steering/tech.md"
 out=$(run_anchors "$r"); [ "$out" = 0 ] && b=ok || b="no(exit=$out: $(head -c 200 "$TMP/aerr"))"
 mkdir -p "$r/.agents"; agy_stop 180 30 > "$r/.agents/hooks.json"
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
@@ -6652,7 +6697,7 @@ agy_groups() { # agy_groups <gates' enabled> <fast check's enabled> [noreview] �
   printf '{"gate-sdd":{"enabled":%s,"Stop":[{"type":"command","command":"sh .agents/hooks/quality-gate.sh","timeout":600}%s]},"gate-sdd-fast-check":{"enabled":%s,"PostToolUse":[{"matcher":"write_file","hooks":[{"type":"command","command":"( true ) 1>&2; echo {}","timeout":60}]}]}}\n' "$1" "$_rv" "$2"
 }
 agy_switch_case() { # agy_switch_case <name> <file content> — exit code, stderr in $TMP/aerr
-  _r=$(anc_git "$1"); mkdir -p "$_r/.agents"; printf '%s\n' "$2" > "$_r/.agents/hooks.json"; git -C "$_r" add -A
+  fixture _r anc_git "$1"; mkdir -p "$_r/.agents"; printf '%s\n' "$2" > "$_r/.agents/hooks.json"; git -C "$_r" add -A
   run_anchors "$_r"
 }
 
@@ -6681,7 +6726,7 @@ out=$(agy_switch_case anc-sw-none '{"their-hooks":{"enabled":false,"Stop":[{"typ
 
 # 390. #330 — a library without gate_hook_switches fails with the guard's diagnosis, not exit 127.
 #      #323's review found the review gate's guard loop missing the functions that change added.
-r=$(anc_git anc-sw-stale); git -C "$r" add -A
+fixture r anc_git anc-sw-stale; git -C "$r" add -A
 python3 - "$r/hooks/gate-lib.sh" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); src = p.read_text(); assert "\ngate_hook_switches() {" in src
@@ -6702,7 +6747,7 @@ case "$out:$err" in 1:*"no gate_hook_switches"*"predates"*) c6=ok ;; *) c6="no(e
 #      The third half is the control that keeps the first honest: the wrapper run with neither
 #      variable blocks, so the validator really is reached and really does depend on finding the
 #      library — a gate that skipped its validators would pass the first half too.
-p=$(pg_repo pg-migrated); mkdir -p "$p/project/scripts"
+fixture p pg_repo pg-migrated; mkdir -p "$p/project/scripts"
 cp "$ROOT/assets/check-steering-anchors.sh" "$p/project/scripts/"
 printf -- '- Validators: sh scripts/check-steering-anchors.sh\n- Source globs: *.txt\n- Reviewer: test-reviewer\n' > "$p/project/.steering/tech.md"
 printf -- '- Owns: x\n' > "$p/project/.steering/product.md"
@@ -6742,7 +6787,7 @@ sourced() { # sourced <env file> <var> — the value a Bash command would see af
   sh -c '. "$1" && eval "printf %s \"\${$2-UNSET}\""' _ "$1" "$2" 2>/dev/null
 }
 roots_in() { grep -c '^export GATE_SDD_PLUGIN_ROOT=' "$1" 2>/dev/null; }
-p=$(pg_repo "pg env'220"); ef="$TMP/env-220-a"; printf 'export OTHER_HOOK=1\n' > "$ef"
+fixture p pg_repo "pg env'220"; ef="$TMP/env-220-a"; printf 'export OTHER_HOOK=1\n' > "$ef"
 out=$(run_pg_env "$p" steering-digest.sh "$ef")
 [ "$(head -1 "$ef")" = "export OTHER_HOOK=1" ] && [ "$(roots_in "$ef")" = 1 ] && [ "$(sourced "$ef" GATE_SDD_PLUGIN_ROOT)" = "$p/plugin" ] \
   && [ "$(sourced "$ef" OTHER_HOOK)" = 1 ] && a=ok || a="no($out; $(cat "$ef"))"
@@ -6757,14 +6802,14 @@ out=$(run_pg_env "$p" steering-digest.sh "$TMP/env-220-e")
 case "$out" in *"exit=0"*) e=ok ;; *) e="no($out)" ;; esac
 cmp -s "$TMP/pgout" "$TMP/pgout-plain" || e="no(stdout differs)"; [ -s "$TMP/pgerr" ] && e="no(stderr $(head -c 80 "$TMP/pgerr"))"
 grep -q 'Repo facts' "$TMP/pgout-plain" || e="no(the digest did not run)"
-p=$(pg_repo pg-env-220-f); rm -rf "$p/project/.steering"; ef="$TMP/env-220-f"
+fixture p pg_repo pg-env-220-f; rm -rf "$p/project/.steering"; ef="$TMP/env-220-f"
 out=$(run_pg_env "$p" steering-digest.sh "$ef")
 [ "$(sourced "$ef" GATE_SDD_PLUGIN_ROOT)" = "$p/plugin" ] && f=ok || f="no($out)"; [ -s "$TMP/pgout" ] && f="no(printed)"
-p=$(pg_repo pg-env-220-g); mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
+fixture p pg_repo pg-env-220-g; mkdir -p "$p/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$p/project/.claude/hooks/"
 printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"sh .claude/hooks/steering-digest.sh"}]}]}}' > "$p/project/.claude/settings.json"
 ef="$TMP/env-220-g"; out=$(run_pg_env "$p" steering-digest.sh "$ef")
 [ "$(sourced "$ef" GATE_SDD_PLUGIN_ROOT)" = "$p/plugin" ] && g=ok || g="no($out)"; [ -s "$TMP/pgout" ] && g="no(printed: the digest did not stand down)"
-p=$(pg_repo pg-env-220-h); h=ok
+fixture p pg_repo pg-env-220-h; h=ok
 for gate in quality-gate.sh review-gate.sh; do
   run_pg_env "$p" "$gate" "$TMP/env-220-h" >/dev/null; [ -e "$TMP/env-220-h" ] && h="no($gate wrote)"
 done
@@ -6803,7 +6848,7 @@ run_pg_auto() { # run_pg_auto <fixture root> <gate> [VAR=value ...] — run_pg w
 }
 off_line() { tail -n 1 "$TMP/pgout" | grep -- 'runs no plugin auto-update pass'; }  # the line, when it is last on stdout
 with_manifest() { mkdir -p "$1/plugin/.claude-plugin"; printf '{"name":"gate-sdd","version":"9.9.9"}\n' > "$1/plugin/.claude-plugin/plugin.json"; }
-p=$(pg_repo pg-auto-221); with_manifest "$p"
+fixture p pg_repo pg-auto-221; with_manifest "$p"
 out=$(run_pg_auto "$p" steering-digest.sh DISABLE_AUTOUPDATER=1)
 case "$out" in *"exit=0"*) a=ok ;; *) a="no($out)" ;; esac
 grep -q 'Repo facts' "$TMP/pgout" || a="no(no digest)"
@@ -6823,12 +6868,12 @@ f=ok; for gate in quality-gate.sh review-gate.sh; do
   run_pg_auto "$p" "$gate" DISABLE_AUTOUPDATER=1 >/dev/null
   grep -q 'runs no plugin auto-update pass' "$TMP/pgout" && f="no($gate printed it)"
 done
-q=$(pg_repo pg-auto-221-g); with_manifest "$q"; rm -rf "$q/project/.steering"
+fixture q pg_repo pg-auto-221-g; with_manifest "$q"; rm -rf "$q/project/.steering"
 out=$(run_pg_auto "$q" steering-digest.sh DISABLE_AUTOUPDATER=1); case "$out" in *"exit=0"*) g=ok ;; *) g="no($out)" ;; esac; [ -s "$TMP/pgout" ] && g="no(printed)"
-q=$(pg_repo pg-auto-221-h); with_manifest "$q"; mkdir -p "$q/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$q/project/.claude/hooks/"
+fixture q pg_repo pg-auto-221-h; with_manifest "$q"; mkdir -p "$q/project/.claude/hooks"; cp "$ROOT/hooks/steering-digest.sh" "$ROOT/hooks/gate-lib.sh" "$q/project/.claude/hooks/"
 printf '%s\n' '{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"sh .claude/hooks/steering-digest.sh"}]}]}}' > "$q/project/.claude/settings.json"
 out=$(run_pg_auto "$q" steering-digest.sh DISABLE_AUTOUPDATER=1); case "$out" in *"exit=0"*) h=ok ;; *) h="no($out)" ;; esac; [ -s "$TMP/pgout" ] && h="no(printed)"
-q=$(pg_repo pg-auto-221-i)
+fixture q pg_repo pg-auto-221-i
 run_pg_auto "$q" steering-digest.sh DISABLE_AUTOUPDATER=1 >/dev/null
 if l=$(off_line); then case "$l" in *"unknown"*) i=ok ;; *) i="no($(printf '%s' "$l" | head -c 120))" ;; esac; else i="no(no line)"; fi
 [ "$a$b$c$d$e$f$g$h$i" = "okokokokokokokokok" ] && report "plugin-gate says when this session runs no plugin auto-update pass, after the digest, and only then" ok \
@@ -6871,7 +6916,7 @@ receipt_repo() {
 }
 
 # 34. A mirror that is not a SOURCE must fail, with assertions stripped.
-r=$(receipt_repo receipt-mirror)
+fixture r receipt_repo receipt-mirror
 
 # The control runs FIRST, and it is not decoration: without it a case that fails for any
 # reason at all — a bad copy, a python3 that is not there — reads as a caught bug. It is
@@ -7034,7 +7079,7 @@ run_templates() { ( cd "$1" && python3 scripts/check-templates.py >/dev/null 2>"
 # thing we did not" is established beside it. The chore assertion is the other half of the
 # same argument: chore's T1 adds tests with no red step, and flagging it would mean the guard
 # had learned "mentions tests" rather than "names a red step with nothing to answer it".
-r=$(templates_repo tpl-split)
+fixture r templates_repo tpl-split
 write_templates "$r" "- [ ] T1: failing test for <behavior> — then the implementation that makes it pass"
 out=$(run_templates "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
@@ -7063,12 +7108,12 @@ case "$berr" in *"(Bug)"*) c6=ok ;; *) c6=no ;; esac
 # The guard's whole job is to compare something. Existence is not readability — case 32
 # established that as a real third state — and a guard that reports success about a file it
 # never opened is the shape this repo has shipped four times.
-r=$(templates_repo tpl-missing)          # no templates.md written at all
+fixture r templates_repo tpl-missing          # no templates.md written at all
 out=$(run_templates "$r"); err=$(cat "$TMP/terr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"is missing"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(templates_repo tpl-unreadable)
+fixture r templates_repo tpl-unreadable
 write_templates "$r" "- [ ] T1: failing test for X — then the implementation that makes it pass"
 chmod 000 "$r/skills/spec/templates.md" 2>/dev/null
 # Skipped where chmod does not actually deny access (root, or a filesystem without POSIX
@@ -7092,7 +7137,7 @@ fi
 # Both are #16 in this guard. Zero task lines compared is not zero disagreements found, and a
 # template section whose Tasks block was deleted is a section the guard stopped covering — in
 # neither case may the success line be reachable.
-r=$(templates_repo tpl-empty)
+fixture r templates_repo tpl-empty
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 # Three sections, every Tasks heading present, and not one task line under any of them.
@@ -7103,7 +7148,7 @@ out=$(run_templates "$r"); err=$(cat "$TMP/terr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"nothing"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(templates_repo tpl-nosection)
+fixture r templates_repo tpl-nosection
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 # Bug's Tasks block has been deleted entirely. Feature and Chore are intact and folded, so
@@ -7129,7 +7174,7 @@ case "$err2" in *"Bug"*) c4=ok ;; *) c4=no ;; esac
 # work-set while the other two kept the total non-zero, and the success line was reachable
 # with the split still in the file. Reaching it needed nothing adversarial — bolding a task
 # id, or an em dash instead of a colon, is ordinary drift in the file this guard watches.
-r=$(templates_repo tpl-drift)
+fixture r templates_repo tpl-drift
 
 # Feature's Tasks heading is present and its only task line is bolded. Under the old
 # TASK_LINE it parsed as nothing at all; the section still had a key, the global total was
@@ -7150,7 +7195,7 @@ out=$(run_templates "$r")
 
 # And a section that genuinely contributes no task lines, while the others do — the case the
 # global total cannot see.
-r=$(templates_repo tpl-onesection)
+fixture r templates_repo tpl-onesection
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 doc = ("# t\n\n## Feature\n\n## 3. Tasks (TDD-ordered)\n\n"          # heading, no task lines
@@ -7167,7 +7212,7 @@ case "$err2" in *"Feature"*) c6=ok ;; *) c6=no ;; esac
 # green cue was a bare `implement`, which matches the substring inside `skills/implement/` —
 # and the folded templates now reference that loop in a blockquote right above the task lines,
 # so moving the reference onto a task line was one edit away from disarming this guard.
-r=$(templates_repo tpl-cite)
+fixture r templates_repo tpl-cite
 write_templates "$r" "- [ ] T1: add a failing test, per skills/implement/SKILL.md"
 out=$(run_templates "$r")
 [ "$out" = "1" ] && c7=ok || c7=no
@@ -7178,7 +7223,7 @@ out=$(run_templates "$r")
 # ACCUSING one can only make it quieter. Applied to both, it traded a wide hole for two narrow
 # ones. The second form needs no code span at all: `failing/regression test` is an ordinary way
 # to write a task line for a template serving both a feature and a bug.
-r=$(templates_repo tpl-redmarkup)
+fixture r templates_repo tpl-redmarkup
 write_templates "$r" '- [ ] T1: write the `failing test` for <behavior>'
 out=$(run_templates "$r")
 [ "$out" = "1" ] && c8=ok || c8=no
@@ -7202,7 +7247,7 @@ out=$(run_templates "$r")
 # The negative half cannot stand alone: a digest that printed nothing at all would satisfy
 # "no archive in the chain". Two positive assertions and a clean stderr corroborate it, so a
 # run that checked nothing cannot report ok. See #16 for why that is written down.
-r=$(anchor_repo dg-flow '- Owns: gates never fail open')
+fixture r anchor_repo dg-flow '- Owns: gates never fail open'
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
 flow=$(grep -F 'The flow is' "$TMP/dgout")
@@ -7218,7 +7263,7 @@ case "$sweep" in *"on request"*) c3=ok ;; *) c3=no ;; esac
 # 186. #233 — the digest on a branch a tag shadows. It named the branch with `rev-parse
 #      --abbrev-ref HEAD`, which lengthens to `heads/12-parked`, and told the session that branch
 #      had no spec directory — at the start of the session about to implement that spec.
-r=$(make_repo dg-tagshadow 1); park_spec "$r" 12-parked 0
+fixture r make_repo dg-tagshadow 1; park_spec "$r" 12-parked 0
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && git tag 12-parked 12-parked && git checkout -q 12-parked ) >/dev/null 2>&1
 ( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
@@ -7230,7 +7275,7 @@ case "$(cat "$TMP/dgout")" in *"The active branch 12-parked has spec .specs/12-p
 # 371. #316 — the digest is a reader of the branch name too. On `feature/12-x` it told the session
 #      the branch had no spec directory under `.specs/`, while the review gate blocked on
 #      `.specs/12-x/spec.md`: a false fact at the start of the session about to work on that spec.
-r=$(make_repo dg-offname 1); spec_off_name "$r" feature/12-x 12-x
+fixture r make_repo dg-offname 1; spec_off_name "$r" feature/12-x 12-x
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && sh hooks/steering-digest.sh >"$TMP/dgout" 2>"$TMP/dgerr" )
 case "$(cat "$TMP/dgout")" in *"The active branch feature/12-x has spec .specs/12-x/spec.md (Status: approved, 0 task(s) still open)."*) c1=ok ;; *) c1=no ;; esac
@@ -7242,7 +7287,7 @@ case "$(cat "$TMP/dgout")" in *"has no spec directory"*) c2=no ;; *) c2=ok ;; es
 # 187. #233 — an unborn branch is named too, where `rev-parse` echoed its argument and the digest
 #      printed the literal `HEAD`. A detached HEAD still prints `HEAD`, unchanged: it has no
 #      branch to name, and this spec moves no line it does not have to.
-r=$(make_repo dg-unborn 1)
+fixture r make_repo dg-unborn 1
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 ( cd "$r" && git checkout -q main && git checkout -q --orphan 13-unborn && mkdir -p .specs/13-unborn \
   && printf '# Spec: unborn\n- Slug: 13-unborn   Status: approved\n\n## 3. Tasks (TDD-ordered)\n- [ ] T1: todo\n' \
@@ -7258,7 +7303,7 @@ case "$(cat "$TMP/dgout")" in *"The active branch HEAD has no spec directory und
 # 188. #233 — case 33's guard, for the reader this spec added. A gate-lib.sh that predates
 #      gate_head_branch degrades the digest visibly, as one that predates gate_steering_value does,
 #      rather than leaving the branch line to a function that is not there.
-r=$(make_repo dg-nohb 1)
+fixture r make_repo dg-nohb 1
 cp "$ROOT/hooks/steering-digest.sh" "$r/hooks/"
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
@@ -7325,7 +7370,7 @@ run_fences() { ( cd "$1" && python3 scripts/check-markdown-fences.py >/dev/null 
 # two separate instructions, one per line, and .specs/61-.../unwrap.py folds them into one.
 # A guard that asked "would the transform join this?" would false-accuse a shipped file. If
 # that assertion ever goes green-by-deletion, the guard has learned "looks like prose".
-r=$(fences_repo mdf-basic)
+fixture r fences_repo mdf-basic
 write_fenced "$r" '```markdown
 - Ordered, not prioritized. Position reflects value, risk, cost, and dependency together.
 ```
@@ -7377,7 +7422,7 @@ out=$(run_fences "$r"); [ "$out" = "0" ] && c5=ok || c5=no
 # sentence #61's own verifier shipped, exiting 0 on a ref that did not resolve after having
 # compared nothing. And a nested or unclosed fence makes a body's structure a guess; a guard
 # that guesses is a guard that fails open on the input it guessed wrong about.
-r=$(fences_repo mdf-closed)
+fixture r fences_repo mdf-closed
 write_fenced "$r" '# A document with no markdown-tagged fence at all
 
 ```python
@@ -7408,7 +7453,7 @@ case "$err" in *"never closed"*) c6=ok ;; *) c6=no ;; esac
 
 # The self-test must be able to FAIL, or it is decoration. Break the rule that makes a
 # placeholder line open a slot, and the sibling-placeholder fixture must start false-accusing.
-r=$(fences_repo mdf-selftest)
+fixture r fences_repo mdf-selftest
 write_fenced "$r" '```markdown
 - a clean item
 ```
@@ -7439,7 +7484,7 @@ case "$err" in *"SELFTEST FAILED"*) c8=ok ;; *) c8=no ;; esac
 # the sabotaged-self-test fixture above, so the guard exited 1 for the wrong reason and a
 # `*markdown*` stderr match was satisfied by the string "check-markdown-fences SELFTEST
 # FAILED". It reported ok against a guard that still had the hole.
-r=$(fences_repo mdf-quoted)
+fixture r fences_repo mdf-quoted
 write_fenced "$r" '````
 ```markdown
 - Ordered, not prioritized. Position reflects value
@@ -7462,7 +7507,7 @@ case "$err" in *"one of the two is Markdown-tagged"*) c10=ok ;; *) c10=no ;; esa
 # is the only way to reach it, and an unreachable backstop is one nobody knows is broken.
 # The self-test still passes under this sabotage (its nested fixture has a Markdown-tagged
 # OUTER fence), so a failure here is the invariant firing and not the self-test.
-r2=$(fences_repo mdf-invariant)
+fixture r2 fences_repo mdf-invariant
 write_fenced "$r2" '````
 ```markdown
 - Ordered, not prioritized. Position reflects value
@@ -7493,7 +7538,7 @@ case "$err" in *"SELFTEST FAILED"*) c15=no ;; *) c15=ok ;; esac   # must be the 
 # A file that exists but cannot be read. Existence is not readability, and the spec's Design
 # promises this as one of three fail-closed ways. The suite already pins the same path for
 # check-templates.py, the reviewer directory, and a steering file.
-r=$(fences_repo mdf-unreadable)
+fixture r fences_repo mdf-unreadable
 write_fenced "$r" '```markdown
 - a clean item
 ```
@@ -7527,7 +7572,7 @@ fi
 # The check is a PAIRING, so both halves are pinned here. A guard that only looked for the
 # clock would go green the day `reviewed_at` left the contract, still demanding a command
 # nothing needed; one that only read the contract would never have caught this.
-r=$(receipt_repo receipt-clock)
+fixture r receipt_repo receipt-clock
 
 # Control first, as case 34 does and for the same reason: without it a case that fails because
 # the fixture is broken reads as a caught bug. The unmutated tree is the FIXED tree, so this
@@ -7575,7 +7620,7 @@ fi
 # A required field and its producer are one fact. Dropping `reviewed_at` from the contract
 # must stop the guard asking for a clock, or the check becomes a rule of its own that outlives
 # the reason it exists — which is how a guard earns the reputation that gets it switched off.
-r=$(receipt_repo receipt-clock-unrequired)
+fixture r receipt_repo receipt-clock-unrequired
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 paths = [
@@ -7617,7 +7662,7 @@ fi
 # `if __debug__:` is not an assert and is deleted by exactly the same flag. #105's check is
 # the newest safety check in this guard and therefore the one most likely to be written that
 # way by someone who did not read #28, so it is pinned by running it stripped.
-r=$(receipt_repo receipt-clock-stripped)
+fixture r receipt_repo receipt-clock-stripped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "reviewers", "dart-flutter-reviewer.md")
@@ -7673,7 +7718,7 @@ clock_branch_fails() { # clock_branch_fails <exit> <stderr-file> <needle> -> ok|
 # 46. A reviewer named in REVIEWERS but absent from disk.
 # Not a skip: scripts/ never ships, so this only ever runs where all five exist. A named
 # reviewer that is not there is a rename nobody finished.
-r=$(receipt_repo receipt-reviewer-gone)
+fixture r receipt_repo receipt-reviewer-gone
 rm -f "$r/reviewers/ts-reviewer.md"
 out=$( cd "$r" && python3 scripts/check-receipt-schema.py >/dev/null 2>"$TMP/gerr"; printf '%s' "$?" )
 c1=$(clock_branch_fails "$out" "$TMP/gerr" "is listed in REVIEWERS but is missing")
@@ -7685,7 +7730,7 @@ c2=$(clock_branch_fails "$out" "$TMP/gerr" "reviewers/ts-reviewer.md")
 # The section match is exact after strip().lower(), so a renamed heading is indistinguishable
 # from an absent one — and both must fail closed. A reviewer with no allow-list is not a
 # narrower reviewer, it is an unscoped one.
-r=$(receipt_repo receipt-policy-renamed)
+fixture r receipt_repo receipt-policy-renamed
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "reviewers", "python-reviewer.md")
@@ -7709,7 +7754,7 @@ fi
 # The completeness half of the pairing, and the one the "cannot recur" claim rests on. The
 # field is added to all three schema copies at once, because a field added to one copy alone
 # is caught by the older drift check and would never reach this branch.
-r=$(receipt_repo receipt-field-unmapped)
+fixture r receipt_repo receipt-field-unmapped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 for parts in (("reviewers", "_shared", "reviewer-contract.md"),
@@ -7744,7 +7789,7 @@ fi
 # The success line is checked as well as the exit code, because "0 reviewer(s) can produce"
 # is the sentence a reader would have skimmed past. A guard is allowed to check nothing only
 # when it says so loudly enough that nobody mistakes it for a pass.
-r=$(receipt_repo receipt-no-reviewers)
+fixture r receipt_repo receipt-no-reviewers
 python3 - "$r" <<'PYEOF'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-receipt-schema.py")
@@ -7776,7 +7821,7 @@ fi
 # nothing caught an existing field's producer being deleted from a reviewer, which is #105's
 # own mechanism running the other way. `reviewed_sha` is the second field with a command
 # behind it, so it is the one that shows the gap.
-r=$(receipt_repo receipt-sha-producer-gone)
+fixture r receipt_repo receipt-sha-producer-gone
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "reviewers", "ts-reviewer.md")
@@ -7863,19 +7908,19 @@ write_spec() {
 # and no invented line is a substitute — both contain a deferral phrase, both are ordinary
 # pre-review tasks, and a guard that flags them would have been tuned until its own spec
 # passed, which is the failure this case exists to make impossible.
-r=$(specs_repo spec-clean)
+fixture r specs_repo spec-clean
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 out=$(run_templates "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
 # $1 = fixture name, $2 = the offending task line. Echoes ok when the guard failed.
 deferred_fails() {
-  rr=$(specs_repo "$1")
+  fixture rr specs_repo "$1"
   write_spec "$rr" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it" "$2"
   [ "$(run_templates "$rr")" = "1" ] && echo ok || echo no
 }
 
-r=$(specs_repo spec-deferred)
+fixture r specs_repo spec-deferred
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it" \
   "- [x] T5: **after the reviewer gate is CLEAN** — bump both manifests to 0.4.4."
 out=$(run_templates "$r"); err=$(cat "$TMP/terr")
@@ -7887,7 +7932,7 @@ c5=$(deferred_fails spec-dash-id "- [ ] T5 — after the reviewer gate is CLEAN,
 c6=$(deferred_fails spec-bold-id "- [ ] **T5** — after the review, bump both manifests.")
 c7=$(deferred_fails spec-mirror "- [x] T5: bump both manifests to 0.4.4 — after the reviewer gate is CLEAN")
 
-r=$(specs_repo spec-describes)
+fixture r specs_repo spec-describes
 write_spec "$r" "113-post-review-task-disarms-the-gate" \
   "- [ ] T1: cases in \`scripts/test-gates.sh\` — a live spec whose Tasks section names post-review work fails \`check-templates.py\` with the spec named; a clean spec passes. (AC4, AC5)" \
   "- [ ] T3: the definition — \`skills/spec/templates.md\` states that no task is sequenced after the review. (AC1)"
@@ -7905,7 +7950,7 @@ out=$(run_templates "$r"); derr=$(cat "$TMP/terr")
 # record to satisfy a guard added afterwards destroys its value as evidence — the #102
 # precedent. A repository with no .specs/ at all, and a spec whose Tasks section has not been
 # written yet, are both states `spec` tells an author to create: flagging them is #8.
-r=$(specs_repo spec-archive)
+fixture r specs_repo spec-archive
 write_spec "$r" "_archive/105-a-clock" "- [x] T5: **after the reviewer gate is CLEAN** — bump both manifests to 0.4.4."
 out=$(run_templates "$r")
 [ "$out" = "0" ] && c1=ok || c1=no
@@ -7914,12 +7959,12 @@ out=$(run_templates "$r")
 # above alone cannot fail if the `_archive` name check is deleted — its fixture sits a level
 # below what iterdir() inspects, so the exemption would still look tested while being gone.
 # An exemption nothing can mutation-test is an exemption that is not really pinned (G-8).
-r=$(specs_repo spec-archive-direct)
+fixture r specs_repo spec-archive-direct
 write_spec "$r" "_archive" "- [x] T5: **after the reviewer gate is CLEAN** — bump both manifests to 0.4.4."
 out=$(run_templates "$r")
 [ "$out" = "0" ] && c1b=ok || c1b=no
 
-r=$(specs_repo spec-none)
+fixture r specs_repo spec-none
 rmdir "$r/.specs"                  # ABSENT, not merely empty — specs_repo creates it, and a
                                    # fixture that leaves it in place never reaches the branch
                                    # this case claims to cover. The two states happen to agree
@@ -7928,7 +7973,7 @@ rmdir "$r/.specs"                  # ABSENT, not merely empty — specs_repo cre
 out=$(run_templates "$r")
 [ "$out" = "0" ] && c2=ok || c2=no
 
-r=$(specs_repo spec-empty)
+fixture r specs_repo spec-empty
 mkdir -p "$r/.specs/9-feature"
 printf '# Spec: x\n\n## 1. Requirements\n- [ ] **AC1:** x.\n\n## 3. Tasks (TDD-ordered)\n' > "$r/.specs/9-feature/spec.md"
 out=$(run_templates "$r")
@@ -7943,7 +7988,7 @@ out=$(run_templates "$r")
 # The same third state as cases 32 and 37. A spec the guard never opened contributes no task
 # lines, and an empty contribution is indistinguishable from a compliant one — so silence
 # here would be the guard reporting success about a file it could not read.
-r=$(specs_repo spec-unreadable)
+fixture r specs_repo spec-unreadable
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 chmod 000 "$r/.specs/9-feature/spec.md" 2>/dev/null
 if cat "$r/.specs/9-feature/spec.md" >/dev/null 2>&1; then
@@ -7967,7 +8012,7 @@ fi
 #      The control is the first shape with a task that defers nothing.
 #      RED-CAPABLE under "the scan parses `- [ ]` under `## 3. Tasks` itself".
 shaped_deferral() {  # <fixture name> <the spec's Tasks section> — echoes the guard's exit code
-  rr=$(specs_repo "$1"); mkdir -p "$rr/.specs/9-feature"
+  fixture rr specs_repo "$1"; mkdir -p "$rr/.specs/9-feature"
   printf '# Spec: x\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n%s\n' "$2" > "$rr/.specs/9-feature/spec.md"
   run_templates "$rr"
 }
@@ -7984,11 +8029,11 @@ c0=$(shaped_deferral shape-def-control "$(printf '## 3. Tasks\n### Phase 2\n* [ 
 #      looks like, so it must not be what a reader that never ran yields: the library gone, and
 #      a library that exits before it defines anything.
 #      RED-CAPABLE under "a reader that fails yields no task lines".
-r=$(specs_repo spec-reader-gone)
+fixture r specs_repo spec-reader-gone
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 mv "$r/hooks/gate-lib.sh" "$r/hooks/gate-lib.sh.gone"
 gone=$(run_templates "$r"); gone_err=$(cat "$TMP/terr")
-r=$(specs_repo spec-reader-broken)
+fixture r specs_repo spec-reader-broken
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 printf 'exit 3\n' > "$r/hooks/gate-lib.sh"
 broken=$(run_templates "$r"); broken_err=$(cat "$TMP/terr")
@@ -8003,14 +8048,14 @@ case "$broken_err" in *"hooks/gate-lib.sh"*) c5=ok ;; *) c5=no ;; esac
 #      examined the line before each task the reader named, and the deferred task on line 9
 #      went unread while the scan reported success.
 #      RED-CAPABLE under "the scan reads the spec in text mode".
-r=$(specs_repo spec-lone-cr); mkdir -p "$r/.specs/9-feature"
+fixture r specs_repo spec-lone-cr; mkdir -p "$r/.specs/9-feature"
 printf '# Spec: x\n- Slug: 9-feature   Status: approved\n\n## 1. Requirements\n- [ ] **AC1:** a criterion.\n\n## 3. Tasks\n- [ ] T1: test the\rthing — then make it pass\n- [ ] T5 — after the review, bump both manifests.\n' > "$r/.specs/9-feature/spec.md"
 out=$(run_templates "$r"); err=$(cat "$TMP/terr")
 case "$err" in *".specs/9-feature/spec.md:9"*) c2=ok ;; *) c2=no ;; esac
 # And a disagreement it cannot rule out by construction is a failure, not a line to judge: a
 # reader naming line 4, the Requirements heading, as a task. Red under "a line the reader
 # names is judged whatever it holds".
-r=$(specs_repo spec-reader-misnumbers)
+fixture r specs_repo spec-reader-misnumbers
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 printf 'gate_tasks_text() { echo "4 open"; }\n' > "$r/hooks/gate-lib.sh"
 mis=$(run_templates "$r"); mis_err=$(cat "$TMP/terr")
@@ -8050,11 +8095,11 @@ run_contracts() { ( cd "$1" && python3 scripts/check-skill-contracts.py >/dev/nu
 # setup error on the turn before the step was written, and a red that comes from the fixture
 # proves nothing about the guard. Written this way, the pre-fix red is the real one: implement
 # carries no bump step, and check-skill-contracts.py does not care.
-r=$(contracts_repo contracts-control)
+fixture r contracts_repo contracts-control
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(contracts_repo contracts-stripped)
+fixture r contracts_repo contracts-stripped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "implement", "SKILL.md")
@@ -8080,7 +8125,7 @@ case "$err" in *"never as a task"*) c3=ok ;; *) c3=no ;; esac
 # loaded in the session does `implement` fall back to `define_subagent` (`EnableWriteTools: true`,
 # `EnableSubagentTools: false`, `EnableMCPTools: false`) or `self`, with an explicit prompt
 # write-ban because `EnableWriteTools: false` strips `run_command`.
-r=$(contracts_repo contracts-54b-control)
+fixture r contracts_repo contracts-54b-control
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
@@ -8092,7 +8137,7 @@ for mut in \
   'write-ban|its prompt must forbid writing any file, the receipt included|its prompt asks for a receipt' \
   'kill|then end the reviewer with `manage_subagents`|then wait for the reviewer'; do
   rest=${mut#*|}; label=${mut%%|*}; target=${rest%%|*}; repl=${rest#*|}
-  r=$(contracts_repo "contracts-ag-$label")
+  fixture r contracts_repo "contracts-ag-$label"
   python3 - "$r" "$target" "$repl" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "implement", "SKILL.md")
@@ -8110,7 +8155,7 @@ done
 #      first file CONTRACTS reads outside skills/, so this is also the case that shows the guard
 #      reads it at all. The mutation is a no-op on a contract without the rule, so the pre-fix red
 #      is the guard's, not the fixture's. c0 is 54b's control, which now holds the contract too.
-r=$(contracts_repo contracts-reviewer-stripped)
+fixture r contracts_repo contracts-reviewer-stripped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "reviewers", "_shared", "reviewer-contract.md")
@@ -8135,7 +8180,7 @@ case "$err" in *"do not poll for the receipt"*) c3=ok ;; *) c3=no ;; esac
 # zero entries, which is indistinguishable from a repository with nothing to check — so the
 # guard printed an affirmative line about specs it never enumerated. That is #16 exactly, in
 # the half of the state space the first cut of this scan did not cover.
-r=$(specs_repo spec-dir-unreadable)
+fixture r specs_repo spec-dir-unreadable
 write_spec "$r" "9-feature" "- [x] T5: **after the reviewer gate is CLEAN** — bump both manifests."
 chmod 000 "$r/.specs/9-feature" 2>/dev/null
 if ls "$r/.specs/9-feature" >/dev/null 2>&1; then
@@ -8149,7 +8194,7 @@ else
   case "$err" in *"cannot be read"*) c2=ok ;; *) c2=no ;; esac
 fi
 
-r=$(specs_repo spec-root-unreadable)
+fixture r specs_repo spec-root-unreadable
 write_spec "$r" "9-feature" "- [ ] T1: failing test for the thing — then the implementation that passes it"
 chmod 000 "$r/.specs" 2>/dev/null
 if ls "$r/.specs" >/dev/null 2>&1; then
@@ -8223,36 +8268,36 @@ run_docset() { ( cd "$1" && python3 scripts/check-document-set.py >/dev/null 2>"
 # the accusing halves on its own. The minimum-mode control is the one with no dogfooding in
 # this repository — every document the full set names exists here — so it is the half most
 # likely to be wrong and is asserted explicitly rather than inferred from the full-mode pass.
-r=$(docset_repo ds-full-ok full); add_full_docs "$r"
+fixture r docset_repo ds-full-ok full; add_full_docs "$r"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(docset_repo ds-min-ok minimum)                       # the three optional documents absent
+fixture r docset_repo ds-min-ok minimum                       # the three optional documents absent
 out=$(run_docset "$r"); [ "$out" = "0" ] && c1=ok || c1=no
 
 # full mode, one required document missing: must fail AND name it.
-r=$(docset_repo ds-full-gap full); add_full_docs "$r"; rm "$r/docs/CONTRACT.md"
+fixture r docset_repo ds-full-gap full; add_full_docs "$r"; rm "$r/docs/CONTRACT.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c2=ok || c2=no
 case "$err" in *CONTRACT.md*) c3=ok ;; *) c3=no ;; esac
 
 # minimum mode must NOT report the optional three as missing...
-r=$(docset_repo ds-min-quiet minimum)
+fixture r docset_repo ds-min-quiet minimum
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$err" in *CONTRACT.md*|*ROADMAP.md*|*NORTH_STAR.md*) c4=no ;; *) c4=ok ;; esac
 
 # ...but it must still verify the MANDATORY set. A mode that checks nothing is not a mode.
-r=$(docset_repo ds-min-gap minimum); rm "$r/docs/BACKLOG.md"
+fixture r docset_repo ds-min-gap minimum; rm "$r/docs/BACKLOG.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c5=ok || c5=no
 case "$err" in *BACKLOG.md*) c6=ok ;; *) c6=no ;; esac
 
 # An optional document PRESENT under minimum is not an error: clarify settled that a
 # minimum-mode project may run `contract` at any point without changing mode.
-r=$(docset_repo ds-min-extra minimum); printf 'x\n' > "$r/docs/CONTRACT.md"
+fixture r docset_repo ds-min-extra minimum; printf 'x\n' > "$r/docs/CONTRACT.md"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c7=ok || c7=no
 
 # The issue templates are part of the set in both modes.
-r=$(docset_repo ds-tpl-gap full); add_full_docs "$r"; rm "$r/.github/ISSUE_TEMPLATE/bug.md"
+fixture r docset_repo ds-tpl-gap full; add_full_docs "$r"; rm "$r/.github/ISSUE_TEMPLATE/bug.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c8=ok || c8=no
 case "$err" in *bug.md*) c9=ok ;; *) c9=no ;; esac
@@ -8269,21 +8314,21 @@ case "$err" in *bug.md*) c9=ok ;; *) c9=no ;; esac
 # chose minimum — and the declaration it exists to enforce is then optional in practice.
 # Reachable with no adversarial input at all: any project installed before this feature has
 # no line.
-r=$(docset_repo ds-nomode "")                    # no `- Mode:` line written
+fixture r docset_repo ds-nomode ""                    # no `- Mode:` line written
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *Mode*) c2=ok ;; *) c2=no ;; esac
 
-r=$(docset_repo ds-badmode velocity)             # a value that is neither minimum nor full
+fixture r docset_repo ds-badmode velocity             # a value that is neither minimum nor full
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c3=ok || c3=no
 case "$err" in *velocity*) c4=ok ;; *) c4=no ;; esac
 
-r=$(docset_repo ds-notech full); rm "$r/.steering/tech.md"
+fixture r docset_repo ds-notech full; rm "$r/.steering/tech.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c5=ok || c5=no
 
-r=$(docset_repo ds-unreadable full); add_full_docs "$r"
+fixture r docset_repo ds-unreadable full; add_full_docs "$r"
 chmod 000 "$r/.steering/tech.md" 2>/dev/null
 if cat "$r/.steering/tech.md" >/dev/null 2>&1; then
   chmod 644 "$r/.steering/tech.md" 2>/dev/null
@@ -8298,7 +8343,7 @@ fi
 
 # A `- Mode:` line the reader cannot parse is the #34 shape: bolded, it yields nothing and
 # the file looks right. It must fail as "no mode", not pass on a default.
-r=$(docset_repo ds-bolded "")
+fixture r docset_repo ds-bolded ""
 printf -- '- **Mode: full**\n' >> "$r/.steering/tech.md"
 out=$(run_docset "$r"); [ "$out" = "1" ] && c8=ok || c8=no
 
@@ -8314,7 +8359,7 @@ out=$(run_docset "$r"); [ "$out" = "1" ] && c8=ok || c8=no
 # a false RED — and treating it as "nothing to check" would be a false GREEN. Neither is
 # acceptable, so it is a named outcome and init does not put this checker on the Validators
 # line of a project configured that way.
-r=$(docset_repo ds-remote full "https://example.invalid/docs")
+fixture r docset_repo ds-remote full "https://example.invalid/docs"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"cannot be verified"*) c2=ok ;; *) c2=no ;; esac
@@ -8341,7 +8386,7 @@ case "$err" in *"not found"*) c3=no ;; *) c3=ok ;; esac     # must NOT read as a
 # anchors guard reads Docs only to test it non-empty — so there is no reader to be stricter
 # than, and `Path("docs/ ")` would fail on a directory named " " with the cause invisible in
 # rendered Markdown. A single rule applied to both would be wrong at one end or the other.
-r=$(docset_repo ds-ws-mode ""); add_full_docs "$r"
+fixture r docset_repo ds-ws-mode ""; add_full_docs "$r"
 printf -- '- Mode: full \n' >> "$r/.steering/tech.md"      # one trailing space
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
@@ -8352,7 +8397,7 @@ case "$err" in *"is not a mode"*) c3=no ;; *) c3=ok ;; esac
 
 # The mirror: `Docs` with a trailing space must still PASS. Strict here would fire on an
 # ordinary steering file and is how a gate gets switched off.
-r=$(docset_repo ds-ws-docs full); add_full_docs "$r"
+fixture r docset_repo ds-ws-docs full; add_full_docs "$r"
 # The assertion below expects a PASS, so a no-op mutation would satisfy it by leaving an
 # ordinary repo — silent green. The needle matches byte-for-byte only because docset_repo
 # writes `- Docs: %s\n`, so the edit reports whether it applied AND the shell checks it: a
@@ -8383,7 +8428,7 @@ out=$(run_docset "$r")
 #
 # The fixture puts the documents where a real project puts them, so a run against `.` finds
 # nothing and the exit code separates the two behaviours.
-r=$(docset_repo ds-docs-blank full); add_full_docs "$r"
+fixture r docset_repo ds-docs-blank full; add_full_docs "$r"
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], ".steering", "tech.md")
@@ -8438,33 +8483,33 @@ init_tree() {
   echo "$r"
 }
 
-r=$(init_tree ds-boot-install bootstrap)
+fixture r init_tree ds-boot-install bootstrap
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "0" ] && c1=ok || c1=no
 
 # The same tree under the two modes that CLAIM the documents must still fail — this is the
 # half that keeps the fix a narrowing rather than a hole. Without it, "bootstrap passes" is
 # satisfiable by a checker that stopped looking at documents altogether.
-r=$(init_tree ds-boot-min-red minimum)
+fixture r init_tree ds-boot-min-red minimum
 out=$(run_docset "$r"); [ "$out" = "1" ] && c2=ok || c2=no
-r=$(init_tree ds-boot-full-red full)
+fixture r init_tree ds-boot-full-red full
 out=$(run_docset "$r"); [ "$out" = "1" ] && c3=ok || c3=no
 
 # bootstrap asserts the INSTALL-time invariant and must still fail on it. A missing issue
 # template is step 3's own output going absent, which is a different fact from an unwritten
 # PRD and must not be waved through with it.
-r=$(init_tree ds-boot-tpl bootstrap); rm "$r/.github/ISSUE_TEMPLATE/chore.md"
+fixture r init_tree ds-boot-tpl bootstrap; rm "$r/.github/ISSUE_TEMPLATE/chore.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c4=ok || c4=no
 case "$err" in *chore.md*) c5=ok ;; *) c5=no ;; esac
 
-r=$(init_tree ds-boot-dirs bootstrap); rmdir "$r/.work_logs"
+fixture r init_tree ds-boot-dirs bootstrap; rmdir "$r/.work_logs"
 out=$(run_docset "$r"); [ "$out" = "1" ] && c6=ok || c6=no
 
 # Its success line must not be the other modes' success line. G-1: "the documents are present"
 # and "the documents were not looked at" cannot share an outcome, and exit 0 is already shared,
 # so the words are the only place the difference can live.
-r=$(init_tree ds-boot-says bootstrap)
+fixture r init_tree ds-boot-says bootstrap
 sout=$( cd "$r" && python3 scripts/check-document-set.py 2>/dev/null )
 case "$sout" in *bootstrap*) c7=ok ;; *) c7=no ;; esac
 case "$sout" in *PRD.md*) c8=ok ;; *) c8=no ;; esac
@@ -8475,7 +8520,7 @@ case "$sout" in *"document(s), "*) c9=no ;; *) c9=ok ;; esac
 # document set in all three modes: a value that is not a path is a misconfiguration whatever
 # the mode, and reading it as "nothing to check yet" would be the false GREEN case 58 exists
 # to forbid, reachable again through the new value.
-r=$(init_tree ds-boot-remote bootstrap)
+fixture r init_tree ds-boot-remote bootstrap
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], ".steering", "tech.md")
@@ -8509,10 +8554,10 @@ spec_in() { mkdir -p "$1"; printf '# Spec\n' > "$1/spec.md"; }
 
 # Control FIRST: the directories init creates, empty, plus the README it will hold. A checker
 # that failed on any `.specs/` at all would satisfy every accusing half below on its own.
-r=$(init_tree ds-boot-nospec bootstrap); printf 'x\n' > "$r/.specs/README.md"; mkdir -p "$r/.specs/_archive"
+fixture r init_tree ds-boot-nospec bootstrap; printf 'x\n' > "$r/.specs/README.md"; mkdir -p "$r/.specs/_archive"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c1=ok || c1=no
 
-r=$(init_tree ds-boot-spec bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-boot-spec bootstrap; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c2=ok || c2=no
 case "$err" in *7-a-thing*) c3=ok ;; *) c3=no ;; esac
@@ -8524,19 +8569,19 @@ case "$err" in *minimum*) c4=ok ;; *) c4=no ;; esac
 # An archived spec counts. A project that shipped work and then swept it has still been built
 # against documents that do not exist, and reading only the live directory would hand it a
 # fresh grace period for tidying up.
-r=$(init_tree ds-boot-arch bootstrap); spec_in "$r/.specs/_archive/7-a-thing"
+fixture r init_tree ds-boot-arch bootstrap; spec_in "$r/.specs/_archive/7-a-thing"
 out=$(run_docset "$r"); [ "$out" = "1" ] && c5=ok || c5=no
 
 # A directory under `.specs/` with no spec.md is not a spec. `_archive/` itself is one of
 # these, and so is anything a session left behind.
-r=$(init_tree ds-boot-bare bootstrap); mkdir -p "$r/.specs/7-a-thing"
+fixture r init_tree ds-boot-bare bootstrap; mkdir -p "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c6=ok || c6=no
 
 # THIRD OUTCOME. An unreadable `.specs/` is neither "no spec" nor "a spec", and the difference
 # is invisible in the exit code unless it is made visible: `Path.glob` swallows OSError and
 # would report an unreadable directory as an empty one — reporting the grace period intact
 # because it could not look. G-1, and the #115 lesson in the same shape.
-r=$(init_tree ds-boot-unreadable bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-boot-unreadable bootstrap; spec_in "$r/.specs/7-a-thing"
 chmod 000 "$r/.specs" 2>/dev/null
 if ( cd "$r" && ls .specs >/dev/null 2>&1 ); then
   chmod 755 "$r/.specs" 2>/dev/null
@@ -8555,7 +8600,7 @@ fi
 # checker could not look. The outer scandir being guarded does not cover this: found in review,
 # and it is the file's own docstring promise delivered for the outer directory only. It was
 # also interpreter-dependent, which means it was not a verdict.
-r=$(init_tree ds-boot-slug-unreadable bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-boot-slug-unreadable bootstrap; spec_in "$r/.specs/7-a-thing"
 chmod 000 "$r/.specs/7-a-thing" 2>/dev/null
 if ( cd "$r" && cat .specs/7-a-thing/spec.md >/dev/null 2>&1 ); then
   chmod 755 "$r/.specs/7-a-thing" 2>/dev/null
@@ -8573,7 +8618,7 @@ fi
 # The entry landed in no list, the caller saw no specs, and the grace period was reported
 # intact with a spec on disk — the fail-open direction, reached by a definition of "spec
 # directory" narrower than the design's. Found in review of the fix for the permission case.
-r=$(init_tree ds-boot-symlink bootstrap); spec_in "$TMP/ds-boot-symlink-elsewhere/7-a-thing"
+fixture r init_tree ds-boot-symlink bootstrap; spec_in "$TMP/ds-boot-symlink-elsewhere/7-a-thing"
 ln -s "$TMP/ds-boot-symlink-elsewhere/7-a-thing" "$r/.specs/7-a-thing" 2>/dev/null
 if [ -L "$r/.specs/7-a-thing" ]; then
   out=$(run_docset "$r"); err=$(cat "$TMP/derr")
@@ -8591,7 +8636,7 @@ fi
 # case proving it does not fire on a correct repo. A dangling link holds no spec, and `is_dir()`
 # answers a definite ENOENT rather than an unknown — so it must stay silent, not join the
 # `unreadable` list that a loop or a permission wall belongs in.
-r=$(init_tree ds-boot-dangling bootstrap)
+fixture r init_tree ds-boot-dangling bootstrap
 ln -s "$TMP/ds-boot-dangling-nowhere" "$r/.specs/7-dangling" 2>/dev/null
 # `-L` alone is true of ANY symlink, so a future fixture creating that target would turn this
 # into "a symlinked directory holding no spec.md" — still green, for a different reason, and
@@ -8605,7 +8650,7 @@ fi
 
 # ...and the scan is `bootstrap`-only. In minimum and full a spec is the ordinary state of a
 # working project, and failing on one would fire on every repository that uses this harness.
-r=$(docset_repo ds-min-spec minimum); spec_in "$r/.specs/7-a-thing"
+fixture r docset_repo ds-min-spec minimum; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c9=ok || c9=no
 
 [ "$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10$c11$c12$c13$c14" = "okokokokokokokokokokokokokok" ] \
@@ -8631,7 +8676,7 @@ target_in() { printf -- '- Target: %s\n' "$2" >> "$1/.steering/tech.md"; }
 # opt-in three, named as a group — and this control is why they stay unnamed.) Every accusing
 # half below is satisfiable by a
 # checker that simply prints all six documents always.
-r=$(init_tree ds-tgt-absent bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-tgt-absent bootstrap; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); base_err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$base_err" in *NORTH_STAR.md*) c2=no ;; *) c2=ok ;; esac
@@ -8639,7 +8684,7 @@ case "$base_err" in *PRD.md*) c3=ok ;; *) c3=no ;; esac
 
 # `- Target: full` and a spec: the block must now name the three the full set adds, and still
 # name the three it never stopped owing.
-r=$(init_tree ds-tgt-full bootstrap); target_in "$r" full; spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-tgt-full bootstrap; target_in "$r" full; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c4=ok || c4=no
 case "$err" in *NORTH_STAR.md*) c5=ok ;; *) c5=no ;; esac
@@ -8650,7 +8695,7 @@ case "$err" in *PRD.md*) c8=ok ;; *) c8=no ;; esac
 # `- Target: minimum` is not the same message as no target at all — it is a choice that was
 # made, and it must not silently produce the "you have not chosen" wording. It owes three
 # documents, and must NOT name the opt-in three.
-r=$(init_tree ds-tgt-min bootstrap); target_in "$r" minimum; spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-tgt-min bootstrap; target_in "$r" minimum; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c9=ok || c9=no
 case "$err" in *NORTH_STAR.md*|*ROADMAP.md*) c10=no ;; *) c10=ok ;; esac
@@ -8658,7 +8703,7 @@ case "$err" in *PRD.md*) c11=ok ;; *) c11=no ;; esac
 
 # The target must not rescue a bootstrap project that has NOT started: no spec, still green.
 # Without this, "names six documents" is satisfiable by a checker that blocks on the target.
-r=$(init_tree ds-tgt-nospec bootstrap); target_in "$r" full
+fixture r init_tree ds-tgt-nospec bootstrap; target_in "$r" full
 out=$(run_docset "$r"); [ "$out" = "0" ] && c12=ok || c12=no
 
 [ "$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10$c11$c12" = "okokokokokokokokokokokok" ] \
@@ -8678,7 +8723,7 @@ out=$(run_docset "$r"); [ "$out" = "0" ] && c12=ok || c12=no
 
 # Wrong value, and the value itself must appear — "not a target" without the offending text is
 # a diagnosis on a one-line file the reader has to go hunting through anyway.
-r=$(init_tree ds-tgt-bogus bootstrap); target_in "$r" ful
+fixture r init_tree ds-tgt-bogus bootstrap; target_in "$r" ful
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *ful*) c2=ok ;; *) c2=no ;; esac
@@ -8686,7 +8731,7 @@ case "$err" in *ful*) c2=ok ;; *) c2=no ;; esac
 # Trailing whitespace is TOLERATED here, and the asymmetry with `- Mode:` is the point: Mode is
 # byte-compared against what gate_steering_value hands the shell, and Target has no shell
 # reader to be stricter than. Strict here would reject a line that reads correctly to a human.
-r=$(init_tree ds-tgt-ws bootstrap)
+fixture r init_tree ds-tgt-ws bootstrap
 printf -- '- Target: full \n' >> "$r/.steering/tech.md"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c3=ok || c3=no
 # ...and it must be honoured, not merely not-rejected. Without this the strip could be a
@@ -8698,7 +8743,7 @@ case "$err" in *NORTH_STAR.md*) c4=ok ;; *) c4=no ;; esac
 # An EMPTY value is the absent case, not the wrong-value case. `- Target:` with nothing after
 # it is a line someone started and did not finish; failing on it would block an install over
 # punctuation, and CAP-4 is the falsifier.
-r=$(init_tree ds-tgt-empty bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-tgt-empty bootstrap; spec_in "$r/.specs/7-a-thing"
 printf -- '- Target: \n' >> "$r/.steering/tech.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c5=ok || c5=no
@@ -8707,13 +8752,13 @@ case "$err" in *"minimum"*) c7=ok ;; *) c7=no ;; esac
 
 # SPENT. A settled mode makes the target history, and a project that declared `minimum` after
 # targeting `full` changed its mind — a decision, not a disagreement to police.
-r=$(docset_repo ds-tgt-spent minimum); target_in "$r" full
+fixture r docset_repo ds-tgt-spent minimum; target_in "$r" full
 out=$(run_docset "$r"); [ "$out" = "0" ] && c8=ok || c8=no
 
 # The strongest half: even an UNPARSEABLE target is unread once the mode is settled. If the
 # validation ran before the mode check, this would be red — and every project that upgraded
 # past bootstrap with a typo in a line nothing reads would be blocked by it.
-r=$(docset_repo ds-tgt-spent-bogus full); add_full_docs "$r"; target_in "$r" nonsense
+fixture r docset_repo ds-tgt-spent-bogus full; add_full_docs "$r"; target_in "$r" nonsense
 out=$(run_docset "$r"); [ "$out" = "0" ] && c9=ok || c9=no
 
 [ "$c1$c2$c3$c4$c5$c6$c7$c8$c9" = "okokokokokokokokok" ] \
@@ -8734,13 +8779,13 @@ out=$(run_docset "$r"); [ "$out" = "0" ] && c9=ok || c9=no
 sout_docset() { ( cd "$1" && python3 scripts/check-document-set.py 2>/dev/null ) }
 
 # Control: no target, and the line is what it is today.
-r=$(init_tree ds-adv-absent bootstrap)
+fixture r init_tree ds-adv-absent bootstrap
 s=$(sout_docset "$r")
 case "$s" in *"3 document(s)"*) c1=ok ;; *) c1=no ;; esac
 case "$s" in *NORTH_STAR.md*) c2=no ;; *) c2=ok ;; esac
 
 # `- Target: full`: six owed, each named with the skill that writes it.
-r=$(init_tree ds-adv-full bootstrap); target_in "$r" full
+fixture r init_tree ds-adv-full bootstrap; target_in "$r" full
 s=$(sout_docset "$r")
 case "$s" in *"6 document(s)"*) c3=ok ;; *) c3=no ;; esac
 case "$s" in *"NORTH_STAR.md (via northstar)"*) c4=ok ;; *) c4=no ;; esac
@@ -8758,7 +8803,7 @@ case "$s" in *"2 directory(ies)"*) c9=ok ;; *) c9=no ;; esac
 case "$s" in *'`- Mode: full`'*) c10=ok ;; *) c10=no ;; esac
 
 # `- Target: minimum` owes three and must not list the opt-in three.
-r=$(init_tree ds-adv-min bootstrap); target_in "$r" minimum
+fixture r init_tree ds-adv-min bootstrap; target_in "$r" minimum
 s=$(sout_docset "$r")
 case "$s" in *"3 document(s)"*) c11=ok ;; *) c11=no ;; esac
 case "$s" in *NORTH_STAR.md*|*ROADMAP.md*) c12=no ;; *) c12=ok ;; esac
@@ -8779,20 +8824,20 @@ case "$s" in *NORTH_STAR.md*|*ROADMAP.md*) c12=no ;; *) c12=ok ;; esac
 # this case pins is that the CHECKER is indifferent to everything except the name — the body and
 # labels below are the project's own, not the plugin's, and they must not matter.
 docset_repo_tpl() {
-  r=$(docset_repo "$1" "${2:-minimum}")
+  fixture r docset_repo "$1" "${2:-minimum}"
   rm -f "$r/.github/ISSUE_TEMPLATE/bug.md"
   echo "$r"
 }
 
 # Absorbed: the team's wording and labels, at the canonical name. Green.
-r=$(docset_repo_tpl ds-tpl-absorbed)
+fixture r docset_repo_tpl ds-tpl-absorbed
 printf -- '---\nname: Bug Report\nabout: Something is broken\nlabels: defect, needs-triage\n---\n\n## What happened\n' \
   > "$r/.github/ISSUE_TEMPLATE/bug.md"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c1=ok || c1=no
 
 # Not absorbed: the shape the old instruction produced. Red, and it must still NAME the path —
 # the fix narrows nothing about the verdict.
-r=$(docset_repo_tpl ds-tpl-kept)
+fixture r docset_repo_tpl ds-tpl-kept
 printf 'x\n' > "$r/.github/ISSUE_TEMPLATE/bug_report.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c2=ok || c2=no
@@ -8804,14 +8849,14 @@ case "$err" in *"renames an existing template"*) c4=ok ;; *) c4=no ;; esac
 
 # A type with no template at all is the control for that message: still red, still named, and
 # the remedy is as true for it as for the renamed case (AC3).
-r=$(docset_repo_tpl ds-tpl-absent)
+fixture r docset_repo_tpl ds-tpl-absent
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c5=ok || c5=no
 case "$err" in *"ISSUE_TEMPLATE/bug.md"*) c6=ok ;; *) c6=no ;; esac
 
 # The control that keeps the above honest: the unmodified fixture, all three canonical names,
 # must stay green. Without it a checker that failed on every template set would satisfy c2-c6.
-r=$(docset_repo ds-tpl-control minimum)
+fixture r docset_repo ds-tpl-control minimum
 out=$(run_docset "$r"); [ "$out" = "0" ] && c7=ok || c7=no
 
 [ "$c1$c2$c3$c4$c5$c6$c7" = "okokokokokokok" ] \
@@ -8836,11 +8881,11 @@ out=$(run_docset "$r"); [ "$out" = "0" ] && c7=ok || c7=no
 # The control runs first: a guard that failed on every input would satisfy the accusing half
 # on its own. Both mutations are no-ops if their target is already absent, deliberately — a
 # fixture that aborted would report a setup error as a guard failure.
-r=$(contracts_repo contracts-mode-control)
+fixture r contracts_repo contracts-mode-control
 out=$(run_contracts "$r")
 [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(contracts_repo contracts-nomode)
+fixture r contracts_repo contracts-nomode
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "references", "document-modes.md")
@@ -8851,7 +8896,7 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"skills/init/references/document-modes.md"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(contracts_repo contracts-nowiring)
+fixture r contracts_repo contracts-nowiring
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "references", "ci-and-checks.md")
@@ -8866,7 +8911,7 @@ case "$err" in *"Validators"*) c4=ok ;; *) c4=no ;; esac
 # upgrade bullet is what stops a re-run from recreating documents the author deliberately
 # declined — the feature undoing itself — and it read as ordinary advice, so its deletion
 # would have looked like trimming.
-r=$(contracts_repo contracts-noupgrade)
+fixture r contracts_repo contracts-noupgrade
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
@@ -8880,7 +8925,7 @@ case "$err" in *upgrade*) c6=ok ;; *) c6=no ;; esac
 # #82's half: the contract-path guard checks that init NAMES the canonical path, and cannot
 # check that init says WHERE to put it. That sentence is the only statement of the destination,
 # and its absence is what produced four placements for one file.
-r=$(contracts_repo contracts-nodest)
+fixture r contracts_repo contracts-nodest
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "references", "reviewer-and-templates.md")
@@ -8896,7 +8941,7 @@ case "$err" in *"agents directory"*) c8=ok ;; *) c8=no ;; esac
 # silently, so the model picks a reading and the user never learns a choice was made. Deleting
 # the clause reads as removing a redundant case — `bootstrap` is "obviously" minimum-like — and
 # what it removes is the only sentence that makes that obviousness written down.
-r=$(contracts_repo contracts-nobootstrap)
+fixture r contracts_repo contracts-nobootstrap
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "spec", "SKILL.md")
@@ -8916,7 +8961,7 @@ case "$err" in *"has neither, so read it as"*) c11=ok ;; *) c11=no ;; esac
 # file. Restoring the kinder wording undoes the fix while looking like a softened overreach, and
 # every check here stays green: the damage lands only in installs that had templates of their
 # own, which is to say never in this repository.
-r=$(contracts_repo contracts-nomerge)
+fixture r contracts_repo contracts-nomerge
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "references", "reviewer-and-templates.md")
@@ -8944,7 +8989,7 @@ case "$err" in *"canonical filename for its type"*) c14=ok ;; *) c14=no ;; esac
 # deletion is the deletion that review cannot defend — asking one fewer question reads as
 # respecting the operator's attention, and step 2's own five-question budget argues for it,
 # while what it removes is the only producer of a value three guards now consume.
-r=$(contracts_repo contracts-notarget)
+fixture r contracts_repo contracts-notarget
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "references", "document-modes.md")
@@ -8961,7 +9006,7 @@ case "$err" in *Target*) c3=ok ;; *) c3=no ;; esac
 
 # The control, again first: unmutated init must pass, or the accusing half above is satisfied
 # by a guard that fails on everything.
-r=$(contracts_repo contracts-target-control)
+fixture r contracts_repo contracts-target-control
 out=$(run_contracts "$r"); [ "$out" = "0" ] && c4=ok || c4=no
 
 # AC7 is a conjunction — question, DESTINATION, wiring — and the needle above pins only the
@@ -8969,7 +9014,7 @@ out=$(run_contracts "$r"); [ "$out" = "0" ] && c4=ok || c4=no
 # infer where the answer goes; a `- Target:` written into the wrong file resolves to nothing
 # and is discarded in silence, which is the failure the line was added to close. Found in
 # review, in the same shape the `- Mode:` entry still carries.
-r=$(contracts_repo contracts-notarget-dest)
+fixture r contracts_repo contracts-notarget-dest
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
@@ -8996,7 +9041,7 @@ case "$err" in *"read only while Mode is bootstrap"*) c6=ok ;; *) c6=no ;; esac
 # When harness detection is ambiguous or neither is detected, init must interview the operator
 # rather than silently defaulting to Claude Code. Furthermore, init must configure pointers
 # (CLAUDE.md for Claude Code, GEMINI.md for Antigravity, or both) so canonical AGENTS.md is reachable.
-r=$(contracts_repo contracts-noharness)
+fixture r contracts_repo contracts-noharness
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
@@ -9011,10 +9056,10 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *"skills/init/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
 case "$err" in *"Which harness(es) should this project configure?"*) c3=ok ;; *) c3=no ;; esac
 
-r=$(contracts_repo contracts-harness-control)
+fixture r contracts_repo contracts-harness-control
 out=$(run_contracts "$r"); [ "$out" = "0" ] && c4=ok || c4=no
 
-r=$(contracts_repo contracts-nopointers)
+fixture r contracts_repo contracts-nopointers
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "skills", "init", "SKILL.md")
@@ -9082,7 +9127,7 @@ PYEOF
 # "the one that is right passes" sits beside it. The fifth copy is the accusing half, added
 # after review observed that a passing-only case cannot distinguish "looked and found nothing"
 # from "could not look" — G-4.
-r=$(install_reviewers rv-claude ".claude/agents")
+fixture r install_reviewers rv-claude ".claude/agents"
 out=$(unresolved "$r" ".claude/agents")
 case "$out" in *tpl-reviewer*) c0=no ;; *) c0=ok ;; esac
 [ -z "$out" ] && c1=ok || c1=no
@@ -9092,11 +9137,11 @@ case "$out" in *tpl-reviewer*) c0=no ;; *) c0=ok ;; esac
 # so the half that exists to catch a reviewer that cannot open its contract under Antigravity
 # passed on a layout `init` had stopped writing: the fixture agreed with the reviewers rather
 # than with the installer, which is #217's mechanism one file over.
-r=$(install_reviewers rv-antigravity ".agents/agents")
+fixture r install_reviewers rv-antigravity ".agents/agents"
 out2=$(unresolved "$r" ".agents/agents")
 [ -z "$out2" ] && c2=ok || c2=no
 
-r=$(install_reviewers rv-broken ".claude/agents")
+fixture r install_reviewers rv-broken ".claude/agents"
 printf 'x\n\nRead `reviewers/_shared/reviewer-contract.md` first.\n' > "$r/.claude/agents/bad-reviewer.md"
 out3=$(unresolved "$r" ".claude/agents")
 case "$out3" in *bad-reviewer*) c3=ok ;; *) c3=no ;; esac
@@ -9165,34 +9210,34 @@ run_cpath() { ( cd "$1" && python3 scripts/check-contract-path.py >"$TMP/cpout" 
 
 # 62. Agreement passes; ANY single file disagreeing fails and is named; a reviewer naming only
 # the relative form fails for its own reason.
-r=$(cpath_repo cp-control)
+fixture r cpath_repo cp-control
 out=$(run_cpath "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(cpath_repo cp-reviewer)
+fixture r cpath_repo cp-reviewer
 printf 'Read `reviewers/_shared/reviewer-contract.md` first.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *ts-reviewer.md*) c2=ok ;; *) c2=no ;; esac
 
-r=$(cpath_repo cp-template)
+fixture r cpath_repo cp-template
 printf 'Read `../_shared/reviewer-contract.md` first.\n' > "$r/reviewers/_template/reviewer.md"
 out=$(run_cpath "$r"); [ "$out" = "1" ] && c3=ok || c3=no
 
 # The real defect's shape: a document drawing the flat sibling instead of the _shared/ form.
-r=$(cpath_repo cp-layout)
+fixture r cpath_repo cp-layout
 printf '  |-- reviewer-contract.md\n' > "$r/docs/layout.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c4=ok || c4=no
 case "$err" in *layout.md*) c5=ok ;; *) c5=no ;; esac
 
-r=$(cpath_repo cp-sibling)
+fixture r cpath_repo cp-sibling
 printf '".claude/agents/reviewer-contract.md",\n' > "$r/scripts/check-receipt-schema.py"
 out=$(run_cpath "$r"); [ "$out" = "1" ] && c6=ok || c6=no
 
 # A reviewer naming ONLY the relative form. This is what this branch's first cut shipped, and
 # it failed its own review: a reviewer's working directory is the PROJECT ROOT, so that path
 # resolves to nothing.
-r=$(cpath_repo cp-relative-only)
+fixture r cpath_repo cp-relative-only
 printf 'Read `_shared/reviewer-contract.md` first.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c7=ok || c7=no
@@ -9202,7 +9247,7 @@ case "$err" in *"does not name"*) c8=ok ;; *) c8=no ;; esac
 # concrete-path check, so without this sub-case that rule could be deleted with the suite
 # green — a guard half that cannot fail. Here the reviewer names a valid concrete form AND a
 # junk one, so the concrete check is satisfied and only ALLOWED can object.
-r=$(cpath_repo cp-extra-form)
+fixture r cpath_repo cp-extra-form
 printf 'Read `.claude/agents/_shared/reviewer-contract.md`, or `vendor/reviewer-contract.md`.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c9=ok || c9=no
@@ -9212,7 +9257,7 @@ case "$err" in *vendor*) c10=ok ;; *) c10=no ;; esac
 # one concrete form", so before the SHIPPED/INSTALLED split it passed — handing every
 # Antigravity consumer a reviewer that cannot open its contract. That is #82's own shape
 # narrowed to one harness, and two-harness correctness is why the issue's fix was overruled.
-r=$(cpath_repo cp-one-harness)
+fixture r cpath_repo cp-one-harness
 printf 'Read `_shared/reviewer-contract.md`, at `.claude/agents/_shared/reviewer-contract.md`.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c11=ok || c11=no
@@ -9223,7 +9268,7 @@ out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 case "$err" in *"is shipped to both harnesses and does not name .agents/agents/_shared"*) c12=ok ;; *) c12=no ;; esac
 
 # …while the INSTALLED reviewer naming exactly one is correct and must stay green.
-r=$(cpath_repo cp-install-one)
+fixture r cpath_repo cp-install-one
 out=$(run_cpath "$r"); [ "$out" = "0" ] && c13=ok || c13=no
 
 [ "$c0$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10$c11$c12$c13" = "okokokokokokokokokokokokokok" ] && report "one contract placement, any file disagreeing is named, and a shipped reviewer must name both harnesses" ok \
@@ -9231,17 +9276,17 @@ out=$(run_cpath "$r"); [ "$out" = "0" ] && c13=ok || c13=no
      "control=$c0 reviewer-exit=$c1 names=$c2 template=$c3 layout-exit=$c4 names=$c5 sibling=$c6 relative-only=$c7 names-reason=$c8 extra-form=$c9 names-junk=$c10 one-harness=$c11 names-missing=$c12 install-one-ok=$c13"
 
 # 63. A statement the guard cannot find or read is a THIRD outcome, never agreement.
-r=$(cpath_repo cp-missing); rm "$r/docs/layout.md"
+fixture r cpath_repo cp-missing; rm "$r/docs/layout.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *layout.md*) c2=ok ;; *) c2=no ;; esac
 
-r=$(cpath_repo cp-silent); printf 'no mention here at all\n' > "$r/docs/layout.md"
+fixture r cpath_repo cp-silent; printf 'no mention here at all\n' > "$r/docs/layout.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c3=ok || c3=no
 case "$err" in *"names no"*) c4=ok ;; *) c4=no ;; esac
 
-r=$(cpath_repo cp-unreadable)
+fixture r cpath_repo cp-unreadable
 chmod 000 "$r/docs/layout.md" 2>/dev/null
 if cat "$r/docs/layout.md" >/dev/null 2>&1; then
   chmod 644 "$r/docs/layout.md" 2>/dev/null
@@ -9302,7 +9347,7 @@ p.write_text(out)
 PYEOF
 }
 
-r=$(cpath_repo cp-empty-shipped)
+fixture r cpath_repo cp-empty-shipped
 if shrink_cpath "$r" SHIPPED; then cf=ok; else cf=no; fi
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 { [ "$out" = "1" ] && [ "$cf" = ok ]; } && c1=ok || c1=no
@@ -9310,7 +9355,7 @@ case "$err" in *floor*) c2=ok ;; *) c2=no ;; esac
 sout=$(cat "$TMP/cpout")
 case "$sout" in *"source(s) agree"*) c3=no ;; *) c3=ok ;; esac   # the success line must NOT print
 
-r=$(cpath_repo cp-empty-documents)
+fixture r cpath_repo cp-empty-documents
 if shrink_cpath "$r" DOCUMENTS; then cf2=ok; else cf2=no; fi
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 # The REASON, not just the exit code: a guard that dies during import also exits 1, and the
@@ -9324,7 +9369,7 @@ case "$err" in *floor*) : ;; *) c4=no ;; esac
 # emptying INSTALLED drops this repository's own reviewer out of the comparison and prints
 # "9 source(s) agree" at exit 0 — the dogfood file leaving the guard silently, which is the very
 # reason it was added.
-r=$(cpath_repo cp-empty-installed)
+fixture r cpath_repo cp-empty-installed
 if shrink_cpath "$r" INSTALLED; then cf3=ok; else cf3=no; fi
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 { [ "$out" = "1" ] && [ "$cf3" = ok ]; } && c5=ok || c5=no
@@ -9332,7 +9377,7 @@ case "$err" in *Traceback*) c5=no ;; esac
 case "$err" in *floor*) : ;; *) c5=no ;; esac
 
 # A duplicate satisfies a floor that counts entries while displacing the name it replaced.
-r=$(cpath_repo cp-dupe)
+fixture r cpath_repo cp-dupe
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
@@ -9348,7 +9393,7 @@ case "$err" in *duplicate*) c7=ok ;; *) c7=no ;; esac
 
 # An entry moved to the tuple with the weaker obligation — a one-line diff that reads as tidying
 # and hands back round 2's HIGH.
-r=$(cpath_repo cp-misgrouped)
+fixture r cpath_repo cp-misgrouped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
@@ -9366,7 +9411,7 @@ case "$err" in *"only an install may name one destination"*) c9=ok ;; *) c9=no ;
 # A non-reviewer padding SHIPPED to hold the floor while a real reviewer leaves it. Floors and
 # distinctness both pass; only the prefix clause can object. This is the mutation demonstrated
 # in round 3 — pad the tuple, move the reviewer — and it was caught by nothing.
-r=$(cpath_repo cp-misgrouped-shipped)
+fixture r cpath_repo cp-misgrouped-shipped
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
@@ -9382,7 +9427,7 @@ case "$err" in *"does not live under"*) c11=ok ;; *) c11=no ;; esac
 
 # And a reviewer demoted into DOCUMENTS, where the plugin's own copy is an accepted form — the
 # rule under which `reviewers/_shared/reviewer-contract.md`, the original defect, passes.
-r=$(cpath_repo cp-reviewer-in-documents)
+fixture r cpath_repo cp-reviewer-in-documents
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
@@ -9414,7 +9459,7 @@ case "$err" in *"sits in DOCUMENTS"*) c13b=ok ;; *) c13b=no ;; esac
 # `.agents/agents/`, so each mutation here is one file disagreeing, in the direction #146 took.
 #
 # The shipped reviewer line, verbatim from `main`: a reviewer naming the directory no install has.
-r=$(cpath_repo cp-217-shipped-line)
+fixture r cpath_repo cp-217-shipped-line
 printf 'Read `_shared/reviewer-contract.md`, beside this file: `.claude/agents/_shared/reviewer-contract.md` under Claude Code, `.agents/_shared/reviewer-contract.md` under Antigravity.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c1=ok || c1=no
@@ -9423,7 +9468,7 @@ case "$err" in *'ts-reviewer.md: says `.agents/_shared/reviewer-contract.md`'*) 
 # A document naming the old directory, where only the closed set can object: `docs/CONTRACT.md`
 # is not held to naming both destinations, so "does not name" cannot fire, and the path ends in
 # the canonical suffix, so the old rule passed it. This is the sub-case that isolates the rule.
-r=$(cpath_repo cp-217-document-drifts)
+fixture r cpath_repo cp-217-document-drifts
 printf '`.agents/_shared/reviewer-contract.md`\n' > "$r/docs/CONTRACT.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c3=ok || c3=no
@@ -9432,7 +9477,7 @@ case "$err" in *'docs/CONTRACT.md: says `.agents/_shared/reviewer-contract.md`, 
 # The issue's own mutation: `init` and the reviewers disagree on the Antigravity directory. The
 # triage measured this against the proposed closed set and it went red naming `init`; the
 # guard on `main` passed it.
-r=$(cpath_repo cp-217-init-drifts)
+fixture r cpath_repo cp-217-init-drifts
 printf 'copy `_shared/reviewer-contract.md` to `.claude/agents/_shared/reviewer-contract.md` or `.agents/_shared/reviewer-contract.md`\n' > "$r/skills/init/SKILL.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c5=ok || c5=no
@@ -9441,7 +9486,7 @@ case "$err" in *'skills/init/SKILL.md: says `.agents/_shared/reviewer-contract.m
 # `init` naming only the bare form. Every mention is in the closed set, so only the PLACING
 # rule can object — without it the file that writes the placement is pinned to nothing, and the
 # set the documents are held to is anchored to nothing.
-r=$(cpath_repo cp-217-init-bare)
+fixture r cpath_repo cp-217-init-bare
 printf 'copy `_shared/reviewer-contract.md` to it\n' > "$r/skills/init/SKILL.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c7=ok || c7=no
@@ -9450,14 +9495,14 @@ case "$err" in *"skills/init/SKILL.md: writes the placement and does not name .c
 # `docs/fidelity.md` states the placement and was outside the comparison from the day #146 added
 # it — the "unstated omission" the guard's own comment warns about. Pinned as a source: remove
 # it and the guard must report a source it cannot compare, not one fewer agreeing.
-r=$(cpath_repo cp-217-fidelity-gone); rm "$r/docs/fidelity.md"
+fixture r cpath_repo cp-217-fidelity-gone; rm "$r/docs/fidelity.md"
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 [ "$out" = "1" ] && c9=ok || c9=no
 case "$err" in *"docs/fidelity.md: does not exist"*) c10=ok ;; *) c10=no ;; esac
 
 # The PLACING role, under the same two shape rules the other tuples carry. Emptied, it must hit
 # a floor rather than silently release `init` from its obligation …
-r=$(cpath_repo cp-217-empty-placing)
+fixture r cpath_repo cp-217-empty-placing
 if shrink_cpath "$r" PLACING; then cf5=ok; else cf5=no; fi
 out=$(run_cpath "$r"); err=$(cat "$TMP/cperr")
 { [ "$out" = "1" ] && [ "$cf5" = ok ]; } && c11=ok || c11=no
@@ -9466,7 +9511,7 @@ case "$err" in *floor*) : ;; *) c11=no ;; esac
 
 # … and an entry that is not also a DOCUMENTS source is never iterated, so its obligation would
 # evaporate with the success line printing. A shape problem, reported before any file is read.
-r=$(cpath_repo cp-217-placing-outside)
+fixture r cpath_repo cp-217-placing-outside
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "scripts", "check-contract-path.py")
@@ -9560,7 +9605,7 @@ PYEOF
 run_readme() { ( cd "$1" && python3 scripts/check-readme-claims.py >/dev/null 2>"$TMP/rmerr"; printf '%s' "$?" ) }
 
 # 65. Each of the three claims, in each language, and the control first.
-r=$(readme_repo rm-control)
+fixture r readme_repo rm-control
 out=$(run_readme "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 
 # #133. The version is no longer a claim the README makes, so there is no mismatch to detect.
@@ -9568,7 +9613,7 @@ out=$(run_readme "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 # mismatch impossible. Removing it must fail: a README carrying neither a version nor a badge
 # tells the reader nothing, and a guard that shrugged at that would have stopped covering this
 # claim while still exiting 0.
-r=$(readme_repo rm-nobadge)
+fixture r readme_repo rm-nobadge
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.md"); src = p.read_text()
@@ -9582,7 +9627,7 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 case "$err" in *"no badge labelled \`gate-sdd\`"*) c2=ok ;; *) c2=no ;; esac
 
 # The removed number coming back — the half a presence-only check cannot see.
-r=$(readme_repo rm-count)
+fixture r readme_repo rm-count
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.md"); src = p.read_text()
@@ -9596,13 +9641,13 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 case "$err" in *"removed on purpose"*) c4=ok ;; *) c4=no ;; esac
 
 # The receipt count, in each language independently.
-r=$(readme_repo rm-receipts-en)
+fixture r readme_repo rm-receipts-en
 printf 'reviewed_by=inline\n' > "$r/.specs/9-feature/.review-receipt"   # now 2 inline, README says one
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 [ "$out" = "1" ] && c5=ok || c5=no
 case "$err" in *"2 of 2 say reviewed_by=inline"*) c6=ok ;; *) c6=no ;; esac
 
-r=$(readme_repo rm-receipts-ja)
+fixture r readme_repo rm-receipts-ja
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md"); src = p.read_text()
@@ -9628,7 +9673,7 @@ case "$err" in *"but 1 of 2 say reviewed_by=inline"*) c8=ok ;; *) c8=no ;; esac
 # third-party JSON fetch, and looks like a simplification — while what it restores is exactly
 # the hand-edited number this issue removed. Reported as its own cause, because "carries no
 # version badge" sends the next author to add the badge they can already see.
-r=$(readme_repo rm-staticbadge)
+fixture r readme_repo rm-staticbadge
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 import re
@@ -9654,7 +9699,7 @@ case "$err" in *"no badge labelled"*) s3=no ;; *) s3=ok ;; esac
 # A non-version shields badge alongside the real one is fine. Without this, "a static badge
 # fails" is satisfiable by a guard that rejects every badge but one, and a licence or CI badge
 # added later would go red for no reason — LV-4, a gate firing on an ordinary edit.
-r=$(readme_repo rm-otherbadge)
+fixture r readme_repo rm-otherbadge
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9685,7 +9730,7 @@ out=$(run_readme "$r")
 # Inlined rather than using `mutate_badge`: that helper is defined in case 65c, BELOW this
 # point, and a call to an undefined function yields an empty `$r` whose fixture edits land on
 # the repository itself. That happened once on this branch already.
-r=$(readme_repo rm-static-query)
+fixture r readme_repo rm-static-query
 python3 - "$r" <<'PYEOF'
 import pathlib, re, sys
 root = sys.argv[1]
@@ -9739,7 +9784,7 @@ PYEOF
 base="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fm0m0i%2Fgate-oriented-sdd%2Fmain%2Fplugin.json&query=%24.version&prefix=v&label=gate-sdd&color=blue"
 
 # Another owner's manifest.
-r=$(readme_repo rm-badge-fork)
+fixture r readme_repo rm-badge-fork
 mutate_badge "$r" "https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsomeone-else%2Fgate-oriented-sdd%2Fmain%2Fplugin.json&query=%24.version&label=gate-sdd"
 [ "$?" = 0 ] && cf7=ok || cf7=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
@@ -9747,7 +9792,7 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 case "$err" in *someone-else*) u2=ok ;; *) u2=no ;; esac
 
 # The right repo, the wrong file — the near miss a human eye slides over.
-r=$(readme_repo rm-badge-path)
+fixture r readme_repo rm-badge-path
 mutate_badge "$r" "https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fm0m0i%2Fgate-oriented-sdd%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=gate-sdd"
 [ "$?" = 0 ] && cf8=ok || cf8=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
@@ -9757,7 +9802,7 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 case "$err" in *".claude-plugin"*) u3b=ok ;; *) u3b=no ;; esac
 
 # Asking for the wrong FIELD renders someone else's value under a version label.
-r=$(readme_repo rm-badge-query)
+fixture r readme_repo rm-badge-query
 mutate_badge "$r" "https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fm0m0i%2Fgate-oriented-sdd%2Fmain%2Fplugin.json&query=%24.name&label=gate-sdd"
 [ "$?" = 0 ] && cf9=ok || cf9=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
@@ -9765,7 +9810,7 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 case "$err" in *'asks for `$.name`'*) u4b=ok ;; *) u4b=no ;; esac
 
 # GREEN: the same badge with its parameters in a different order must pass.
-r=$(readme_repo rm-badge-reorder)
+fixture r readme_repo rm-badge-reorder
 mutate_badge "$r" "https://img.shields.io/badge/dynamic/json?label=gate-sdd&color=blue&query=%24.version&prefix=v&url=https%3A%2F%2Fraw.githubusercontent.com%2Fm0m0i%2Fgate-oriented-sdd%2Fmain%2Fplugin.json"
 [ "$?" = 0 ] && cfa=ok || cfa=no
 out=$(run_readme "$r")
@@ -9783,7 +9828,7 @@ out=$(run_readme "$r")
 # again, and every check above still passes because the badge is untouched. This is the same
 # hole #115 found in a presence-only check: a guard that verifies what is there cannot notice
 # a removed claim coming back.
-r=$(readme_repo rm-literal-back)
+fixture r readme_repo rm-literal-back
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9806,7 +9851,7 @@ case "$err" in *"1.2.3"*) l3=ok ;; *) l3=no ;; esac
 
 # The Japanese form differs after the number, so it needs its own case rather than an
 # assumption that one pattern covers both.
-r=$(readme_repo rm-literal-back-ja)
+fixture r readme_repo rm-literal-back-ja
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9828,7 +9873,7 @@ case "$err" in *"README.ja.md: states a version"*) l5=ok ;; *) l5=no ;; esac
 # cause returning in a slightly different costume. Dropping that requirement is a behaviour
 # change, and a behaviour change with no case that reddens when it is reverted is a check that
 # can stop checking in silence. G-4, found in review.
-r=$(readme_repo rm-literal-bold)
+fixture r readme_repo rm-literal-bold
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9851,7 +9896,7 @@ case "$err" in *"states a version"*) l7=ok ;; *) l7=no ;; esac
 # exactly the ones the badge renders. Both must stay green: a version stated about something
 # else is a different claim, and a prohibition that fired on them would be a gate people
 # switch off. Distinct from `rm-control`, which carries only the first of the two.
-r=$(readme_repo rm-bare-version)
+fixture r readme_repo rm-bare-version
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9880,7 +9925,7 @@ out=$(run_readme "$r")
 # the next badge is a live possibility, and a dynamic one measuring anything else would have
 # gone red for an edit that broke nothing. G-6: a widening needs an argument AND a case in the
 # direction it can fire wrongly. Case 65b's unrelated badge is STATIC, so it never covered this.
-r=$(readme_repo rm-dynamic-other)
+fixture r readme_repo rm-dynamic-other
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9902,7 +9947,7 @@ case "$err" in *example.invalid*) d2=no ;; *) d2=ok ;; esac
 # ...and selecting by label must still FAIL CLOSED. Renaming the version badge's label leaves
 # no version badge at all, which is the absence branch — not a silent pass because the
 # selector matched nothing. This is the half that makes the narrowing safe.
-r=$(readme_repo rm-badge-relabel)
+fixture r readme_repo rm-badge-relabel
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9931,7 +9976,7 @@ case "$err" in *"no badge labelled \`gate-sdd\`"*) d4=ok ;; *) d4=no ;; esac
 # was told the version badge had gone static — sending the author to fix a badge that was
 # never the subject. The remedy matters more than the verdict here: both outcomes are exit 1,
 # and only the message tells the reader what to do.
-r=$(readme_repo rm-foreign-version-badge)
+fixture r readme_repo rm-foreign-version-badge
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 root = sys.argv[1]
@@ -9969,19 +10014,19 @@ case "$err" in *node*) f4=no ;; *) f4=ok ;; esac
 
 
 # 66. A source the guard cannot read is a THIRD outcome, never agreement.
-r=$(readme_repo rm-nomanifest); rm "$r/plugin.json"
+fixture r readme_repo rm-nomanifest; rm "$r/plugin.json"
 out=$(run_readme "$r"); [ "$out" = "1" ] && c1=ok || c1=no
 
-r=$(readme_repo rm-noreceipts); rm -rf "$r/.specs"
+fixture r readme_repo rm-noreceipts; rm -rf "$r/.specs"
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 [ "$out" = "1" ] && c2=ok || c2=no
 case "$err" in *"no review receipts"*) c3=ok ;; *) c3=no ;; esac   # not "nothing to check"
 
-r=$(readme_repo rm-nojp); rm "$r/README.ja.md"
+fixture r readme_repo rm-nojp; rm "$r/README.ja.md"
 out=$(run_readme "$r"); [ "$out" = "1" ] && c4=ok || c4=no
 
 # A README that stops making the claim at all — the quiet half.
-r=$(readme_repo rm-silent)
+fixture r readme_repo rm-silent
 printf '## Status\n\n**v1.2.3 — pre-release.**\n\nnothing about receipts here.\n' > "$r/README.md"
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 [ "$out" = "1" ] && c5=ok || c5=no
@@ -10001,7 +10046,7 @@ case "$err" in *"does not say how many"*) c6=ok ;; *) c6=no ;; esac
 # the guard printed "no behaviour count asserted" over two files that asserted one, wrong by
 # eleven. A fixture using the phrasing a regex was built around cannot catch that class, so these
 # use the phrasings that were missed.
-r=$(readme_repo rm-count-before)
+fixture r readme_repo rm-count-before
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.md"); src = p.read_text()
@@ -10014,7 +10059,7 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf1" = ok ]; } && c1=ok || c1=no
 case "$err" in *"67 paths across the gates"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(readme_repo rm-count-ja)
+fixture r readme_repo rm-count-ja
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md"); src = p.read_text()
@@ -10029,7 +10074,7 @@ case "$err" in *"67通り"*) c4=ok ;; *) c4=no ;; esac
 
 # A number near "gates" that is NOT a count of them must stay green, or the accuser fires on a
 # correct file — the first widening did, eight times, on URLs and token counts.
-r=$(readme_repo rm-count-noise)
+fixture r readme_repo rm-count-noise
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.md")
@@ -10038,7 +10083,7 @@ PYEOF
 out=$(run_readme "$r"); [ "$out" = "0" ] && c5=ok || c5=no
 
 # reviewed_by is a three-way fact: absent is UNKNOWN, never spawned. Receipts predate the field.
-r=$(readme_repo rm-receipt-unknown)
+fixture r readme_repo rm-receipt-unknown
 printf 'reviewed_sha=abc\nverdict=CLEAN\n' > "$r/.specs/9-feature/.review-receipt"
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 [ "$out" = "1" ] && c6=ok || c6=no
@@ -10048,7 +10093,7 @@ case "$err" in *"Silence is not evidence"*) c7=ok ;; *) c7=no ;; esac
 # the noun against the digits — a counter or a particle sits between — so the ONE form the first
 # cut caught was the one that happened to ship, and a rewrite in the most natural phrasing would
 # have gone unnoticed under a guard printing "no behaviour count asserted".
-r=$(readme_repo rm-count-ja-particle)
+fixture r readme_repo rm-count-ja-particle
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md"); src = p.read_text()
@@ -10065,7 +10110,7 @@ case "$err" in *"67の経路"*) c9=ok ;; *) c9=no ;; esac
 # 「4つのケースは書いてあり」 about the eval suite, and the English says "its four cases are
 # authored" — both are counts near nothing to do with gates, and both must stay green. The
 # widening that caught the six missed forms must not reach these.
-r=$(readme_repo rm-count-ja-noise)
+fixture r readme_repo rm-count-ja-noise
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md")
@@ -10080,7 +10125,7 @@ out=$(run_readme "$r")
 # The Japanese receipt anchor. Dropping it to reach the echo matched any N件 in the file — a
 # false red on an unrelated counter, and a fail-open if the receipt sentence is deleted while a
 # stray one remains. Both directions pinned.
-r=$(readme_repo rm-ja-unrelated-counter)
+fixture r readme_repo rm-ja-unrelated-counter
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md")
@@ -10090,7 +10135,7 @@ then cf5=ok; else cf5=no; fi
 out=$(run_readme "$r")
 { [ "$out" = "0" ] && [ "$cf5" = ok ]; } && c11=ok || c11=no
 
-r=$(readme_repo rm-ja-silent)
+fixture r readme_repo rm-ja-silent
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md")
@@ -10103,7 +10148,7 @@ case "$err" in *"does not say how many"*) c13=ok ;; *) c13=no ;; esac
 
 # The Japanese states the count twice. The anchored one carries the value; the echo must agree
 # with it, and nothing pinned that until mutating the comparison produced zero failures.
-r=$(readme_repo rm-ja-echo)
+fixture r readme_repo rm-ja-echo
 if python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md")
@@ -10143,10 +10188,10 @@ if out == src: raise SystemExit(f"fixture no-op: {sys.argv[2]!r} not found in {p
 p.write_text(out)
 PYEOF
 }
-r=$(readme_repo rm-decl-control)
+fixture r readme_repo rm-decl-control
 out=$(run_readme "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 
-r=$(readme_repo rm-decl-none-ja)
+fixture r readme_repo rm-decl-none-ja
 python3 - "$r" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1], "README.ja.md"); src = p.read_text()
@@ -10159,33 +10204,33 @@ out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf1" = ok ]; } && c1=ok || c1=no
 case "$err" in *"README.ja.md: carries no"*"extraKnownMarketplaces"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(readme_repo rm-decl-autoupdate)
+fixture r readme_repo rm-decl-autoupdate
 decl_edit "$r" README.md '"autoUpdate": true' '"autoUpdate": false' && cf2=ok || cf2=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf2" = ok ]; } && c3=ok || c3=no
 case "$err" in *"README.md: the declaration's \`extraKnownMarketplaces\`"*) c4=ok ;; *) c4=no ;; esac
 
-r=$(readme_repo rm-decl-id)
+fixture r readme_repo rm-decl-id
 decl_edit "$r" README.md '"gate-sdd@gate-oriented-sdd"' '"gate-sdd@a-second-name"' && cf3=ok || cf3=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf3" = ok ]; } && c5=ok || c5=no
 case "$err" in *"README.md: the declaration's \`enabledPlugins\`"*) c6=ok ;; *) c6=no ;; esac
 
 # The template moves and both READMEs stay: each is named, against the template.
-r=$(readme_repo rm-decl-template)
+fixture r readme_repo rm-decl-template
 decl_edit "$r" hooks/templates/claude-code.settings.json '"autoUpdate": true' '"autoUpdate": false' && cf4=ok || cf4=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf4" = ok ]; } && c7=ok || c7=no
 case "$err" in *"README.md: the declaration's"*"README.ja.md: the declaration's"*) c8=ok ;; *) c8=no ;; esac
 
-r=$(readme_repo rm-decl-notemplate); rm "$r/hooks/templates/claude-code.settings.json"
+fixture r readme_repo rm-decl-notemplate; rm "$r/hooks/templates/claude-code.settings.json"
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 [ "$out" = "1" ] && c9=ok || c9=no
 case "$err" in *"has no source"*) c10=ok ;; *) c10=no ;; esac
 
 # The block shows the declaration and nothing else: a `hooks` key beside it would be a quote of
 # something init renders differently per project.
-r=$(readme_repo rm-decl-extra)
+fixture r readme_repo rm-decl-extra
 decl_edit "$r" README.md '  "enabledPlugins"' '  "hooks": {},
   "enabledPlugins"' && cf5=ok || cf5=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
@@ -10208,7 +10253,7 @@ p = r / "README.md"
 p.write_text(p.read_text() + "\n- a list item\n\n" + pad + "```json\n" + body + "\n" + pad + "```\n")
 PYEOF
 }
-r=$(readme_repo rm-decl-two)
+fixture r readme_repo rm-decl-two
 decl_second "$r" "" && cf6=ok || cf6=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf6" = ok ]; } && c13=ok || c13=no
@@ -10217,14 +10262,14 @@ case "$err" in *"README.md: carries 2 declaration blocks"*) c14=ok ;; *) c14=no 
 # …and the second one indented under a list item, which is how this README writes the fences
 # in its Updating bullets. A column-0 fence pattern does not see it, so it would be neither
 # counted nor compared. Round 1's MEDIUM on JSON_FENCE.
-r=$(readme_repo rm-decl-two-indented)
+fixture r readme_repo rm-decl-two-indented
 decl_second "$r" "  " && cf7=ok || cf7=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf7" = ok ]; } && c15=ok || c15=no
 case "$err" in *"README.md: carries 2 declaration blocks"*) c16=ok ;; *) c16=no ;; esac
 
 # Python equality says True == 1, and JSON does not: `"autoUpdate": 1` is not what init writes.
-r=$(readme_repo rm-decl-one-for-true)
+fixture r readme_repo rm-decl-one-for-true
 decl_edit "$r" README.md '"autoUpdate": true' '"autoUpdate": 1' && cf8=ok || cf8=no
 out=$(run_readme "$r"); err=$(cat "$TMP/rmerr")
 { [ "$out" = "1" ] && [ "$cf8" = ok ]; } && c17=ok || c17=no
@@ -10283,7 +10328,7 @@ EOF
 }
 
 # 1. Quality gate blocks when a validator fails and cwd is .agents/
-r=$(antigravity_repo agy-qg-fail 1)
+fixture r antigravity_repo agy-qg-fail 1
 echo '- Validators: false' >> "$r/.steering/tech.md"
 ( cd "$r" && git commit -qam "add failing validator" ) >/dev/null 2>&1
 echo dirty >> "$r/src/main.txt"
@@ -10295,14 +10340,14 @@ case "$out" in *"exit=0"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 
 # 2. Review gate blocks when unreviewed spec is completed and cwd is .agents/
-r=$(antigravity_repo agy-rv-fail 0)
+fixture r antigravity_repo agy-rv-fail 0
 cmd=$(agy_get_cmd "$r/.agents/hooks.json" Stop 1)
 out=$( ( cd "$r/.agents" && sh -c "$cmd" 2>"$TMP/agy_rv_err"; echo "exit=$?" ) )
 case "$out" in *"exit=0"*) c3=ok ;; *) c3=no ;; esac
 case "$out" in *'"decision":"continue"'*) c4=ok ;; *) c4=no ;; esac
 
 # 3. PostToolUse fast-check runs with cwd anchored to repo root
-r=$(antigravity_repo agy-fast-check 1)
+fixture r antigravity_repo agy-fast-check 1
 cmd=$(agy_get_cmd "$r/.agents/hooks.json" PostToolUse 0)
 ( cd "$r/.agents" && sh -c "$cmd" ) >/dev/null 2>&1
 if [ -f "$r/fast_check.txt" ] && [ ! -f "$r/.agents/fast_check.txt" ]; then
@@ -10312,7 +10357,7 @@ else
 fi
 
 # 4. Clean repo passes both gates when cwd is .agents/
-r=$(antigravity_repo agy-clean 0)
+fixture r antigravity_repo agy-clean 0
 echo '- Validators: true' >> "$r/.steering/tech.md"
 head=$(git -C "$r" rev-parse HEAD)
 printf 'verdict=CLEAN\nreviewed_sha=%s\nreviewed_by=inline\n' "$head" > "$r/.specs/9-feature/.review-receipt"
@@ -10332,11 +10377,11 @@ case "$out_rv" in *"exit=0"*) c7=ok ;; *) c7=no ;; esac
 #      with the JSON, under Claude Code's own CLAUDECODE=1 and with no ANTIGRAVITY_* set: the
 #      marker on each command is what says so. On main both exit 2, which Antigravity reads as a
 #      failed hook and so a pass.
-r_qg=$(antigravity_repo agy-marker-qg 1)
+fixture r_qg antigravity_repo agy-marker-qg 1
 echo '- Validators: false' >> "$r_qg/.steering/tech.md"
 ( cd "$r_qg" && git commit -qam "add failing validator" ) >/dev/null 2>&1
 echo dirty >> "$r_qg/src/main.txt"
-r_rv=$(antigravity_repo agy-marker-rv 0)
+fixture r_rv antigravity_repo agy-marker-rv 0
 gbh_res=''
 for i in 0 1; do
   [ "$i" = 0 ] && r=$r_qg || r=$r_rv
@@ -10374,7 +10419,7 @@ json.dump(sub(doc), open(sys.argv[2], 'w'), indent=2)
 # on stderr; it must sit in a group of its own, so `enabled: false` on it leaves the gates on
 # (#330); and its matcher must name the write tools CLI 1.4.7 calls and the ones the hooks page
 # names. The gates' own reader must still find each gate's timeout in the two-group file.
-r=$(antigravity_repo agy-fast-envelope 1)
+fixture r antigravity_repo agy-fast-envelope 1
 render_fast_check "$ROOT/hooks/templates/antigravity.hooks.json" "$r/.agents/hooks.json" \
   'echo LINT-STDOUT; echo LINT-STDERR >&2; exit 1'
 cmd=$(agy_get_cmd "$r/.agents/hooks.json" PostToolUse 0)
@@ -10402,7 +10447,7 @@ rt=$( (cd "$r" && . .agents/hooks/gate-lib.sh && gate_hook_timeout review-gate.s
 # 378. #324 AC1 — the check is the project's command, and a compound one that calls `exit` must
 # end only itself: inline in a brace group or bare, `exit 3` would end the hook before it printed
 # `{}`, which is the parse error again.
-r=$(antigravity_repo agy-fast-exit 1)
+fixture r antigravity_repo agy-fast-exit 1
 render_fast_check "$ROOT/hooks/templates/antigravity.hooks.json" "$r/.agents/hooks.json" \
   'true && echo STEP-ONE; exit 3; echo NEVER'
 cmd=$(agy_get_cmd "$r/.agents/hooks.json" PostToolUse 0)
@@ -10421,7 +10466,7 @@ grep -q STEP-ONE "$TMP/agy_fc_exit_err" && ! grep -q NEVER "$TMP/agy_fc_exit_err
 # git repository root rather than failing open.
 
 # 1. Quality gate blocks when invoked directly from .agents/ with a failing validator
-r=$(antigravity_repo agy-direct-qg 1)
+fixture r antigravity_repo agy-direct-qg 1
 echo '- Validators: false' >> "$r/.steering/tech.md"
 ( cd "$r" && git commit -qam "add failing validator" ) >/dev/null 2>&1
 echo dirty >> "$r/src/main.txt"
@@ -10430,13 +10475,13 @@ case "$out" in *"exit=2"*) c1=ok ;; *) c1=no ;; esac
 case "$out" in *'"decision":"continue"'*) c2=ok ;; *) c2=no ;; esac
 
 # 2. Review gate blocks when invoked directly from .agents/ without a receipt
-r=$(antigravity_repo agy-direct-rv 0)
+fixture r antigravity_repo agy-direct-rv 0
 out=$( ( cd "$r/.agents" && sh hooks/review-gate.sh 2>"$TMP/agy_direct_rv_err"; echo "exit=$?" ) )
 case "$out" in *"exit=2"*) c3=ok ;; *) c3=no ;; esac
 case "$out" in *'"decision":"continue"'*) c4=ok ;; *) c4=no ;; esac
 
 # 3. Clean repo passes both gates when invoked directly from .agents/
-r=$(antigravity_repo agy-direct-clean 0)
+fixture r antigravity_repo agy-direct-clean 0
 echo '- Validators: true' >> "$r/.steering/tech.md"
 head=$(git -C "$r" rev-parse HEAD)
 printf 'verdict=CLEAN\nreviewed_sha=%s\nreviewed_by=inline\n' "$head" > "$r/.specs/9-feature/.review-receipt"
@@ -10471,7 +10516,7 @@ agy_digest_repo() {
 }
 
 # 1. Turn 0 injects steering digest in injectSteps ephemeralMessage with exit 0
-r=$(agy_digest_repo agy-digest-turn0)
+fixture r agy_digest_repo agy-digest-turn0
 raw=$(printf '{"invocationNum": 0}' | ( cd "$r" && sh hooks/steering-digest-antigravity.sh 2>"$TMP/agy_dig_err" ))
 exit_code=$?
 c1_exit=no; c1_json=no
@@ -10487,7 +10532,7 @@ if not ("## Repo facts" in msg and "safety and correctness" in msg and "test-rev
 fi
 
 # 2. Turn 1 emits empty object {} with exit 0
-r=$(agy_digest_repo agy-digest-turn1)
+fixture r agy_digest_repo agy-digest-turn1
 raw=$(printf '{"invocationNum": 1}' | ( cd "$r" && sh hooks/steering-digest-antigravity.sh 2>"$TMP/agy_dig_err" ))
 exit_code=$?
 c2_exit=no; c2_json=no
@@ -10501,7 +10546,7 @@ if json.loads(sys.argv[1]) != {}:
 fi
 
 # 3. Missing, empty, or malformed stdin emits {} with exit 0
-r=$(agy_digest_repo agy-digest-invalid)
+fixture r agy_digest_repo agy-digest-invalid
 out_empty=$(printf '' | ( cd "$r" && sh hooks/steering-digest-antigravity.sh 2>/dev/null ))
 ex_empty=$?
 out_missing=$(printf '{"conversationId":"abc"}' | ( cd "$r" && sh hooks/steering-digest-antigravity.sh 2>/dev/null ))
@@ -10519,7 +10564,7 @@ if json.loads(sys.argv[1]) != {} or json.loads(sys.argv[2]) != {} or json.loads(
 fi
 
 # 4. Subdirectory invocation (.agents) anchors to repository root
-r=$(agy_digest_repo agy-digest-subdir)
+fixture r agy_digest_repo agy-digest-subdir
 raw=$(printf '{"invocationNum": 0}' | ( cd "$r/.agents" && sh ../hooks/steering-digest-antigravity.sh 2>"$TMP/agy_dig_err" ))
 exit_code=$?
 c4=no
@@ -10534,7 +10579,7 @@ if not ("## Repo facts" in msg and "safety and correctness" in msg):
 fi
 
 # 5. Missing .steering directory outputs fallback digest without error
-r=$(agy_digest_repo agy-digest-nosteering)
+fixture r agy_digest_repo agy-digest-nosteering
 rm -rf "$r/.steering"
 raw=$(printf '{"invocationNum": 0}' | ( cd "$r" && sh hooks/steering-digest-antigravity.sh 2>"$TMP/agy_dig_err" ))
 exit_code=$?
@@ -10578,7 +10623,8 @@ manifest_repo() {
   [ -f "$ROOT/.claude-plugin/hooks.json" ] && cp "$ROOT/.claude-plugin/hooks.json" "$r/.claude-plugin/"
   for f in "$ROOT"/hooks/*.sh; do cp "$f" "$r/hooks/"; done
   # #304 AC8: this repository's own Stop timeouts, held to gate-lib.sh's ceilings with the plugin's.
-  mkdir -p "$r/.claude/agents" && cp "$ROOT/.claude/settings.json" "$r/.claude/"
+  mkdir -p "$r/.claude/agents"
+  cp "$ROOT/.claude/settings.json" "$r/.claude/"
   cp "$ROOT/.claude/agents/gate-sdd-reviewer.md" "$r/.claude/agents/"
   printf '# AGENTS\n' > "$r/AGENTS.md"
   cp -R "$ROOT/reviewers" "$r/reviewers"
@@ -10593,50 +10639,50 @@ manifest_repo() {
 run_manifest() { ( cd "$1" && python3 scripts/check-manifests.py >/dev/null 2>"$TMP/mferr"; printf '%s' "$?" ) }
 
 bad=""
-r=$(manifest_repo mf-control)
+fixture r manifest_repo mf-control
 out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(tr '\n' ';' < "$TMP/mferr" | head -c 200)] "
 
-r=$(manifest_repo mf-rules-populated)
+fixture r manifest_repo mf-rules-populated
 mkdir -p "$r/rules"; printf '# Leaked\n' > "$r/rules/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-populated=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-rules-empty)
+fixture r manifest_repo mf-rules-empty
 mkdir -p "$r/rules"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-empty=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-rules-symlink)
+fixture r manifest_repo mf-rules-symlink
 ln -s ../nonexistent-rules "$r/rules"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"rules/ exists at the plugin root"*) ;; *) bad="$bad[rules-symlink=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-root-gemini-md)
+fixture r manifest_repo mf-root-gemini-md
 printf '# GEMINI\n' > "$r/GEMINI.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"GEMINI.md exists at the plugin root"*) ;; *) bad="$bad[gemini-md=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-release-agents-md)
+fixture r manifest_repo mf-release-agents-md
 rm -r "$r/.specs" "$r/.work_logs"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[release-agents=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-missing-root)
+fixture r manifest_repo mf-missing-root
 rm -f "$r/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"missing: AGENTS.md"*) ;; *) bad="$bad[missing-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-broken-symlink-root)
+fixture r manifest_repo mf-broken-symlink-root
 rm -f "$r/AGENTS.md"; ln -s nonexistent-agents.md "$r/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[broken-symlink-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-dir-root)
+fixture r manifest_repo mf-dir-root
 rm -f "$r/AGENTS.md"; mkdir -p "$r/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[dir-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 
-r=$(manifest_repo mf-badutf8-root)
+fixture r manifest_repo mf-badutf8-root
 python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"\xff\xfe# bad\n")' "$r/AGENTS.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[badutf8-root=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
@@ -10644,7 +10690,7 @@ case "$out:$err" in 1:*"AGENTS.md"*) ;; *) bad="$bad[badutf8-root=$out: $(printf
 [ -z "$bad" ] && report "check-manifests forbids rules/ and root GEMINI.md, forbids AGENTS.md in release payloads, and requires readable AGENTS.md in dogfood" ok \
   || report "check-manifests forbids rules/ and root GEMINI.md, forbids AGENTS.md in release payloads, and requires readable AGENTS.md in dogfood" no "$bad"
 
-r=$(manifest_repo mf-unreadable-agents)
+fixture r manifest_repo mf-unreadable-agents
 chmod 000 "$r/AGENTS.md" 2>/dev/null
 if cat "$r/AGENTS.md" >/dev/null 2>&1; then
   chmod 644 "$r/AGENTS.md" 2>/dev/null
@@ -10660,26 +10706,26 @@ fi
 # #83. init step 3 copies .specs/README.md, .specs/_archive/README.md and .work_logs/README.md
 # from assets/directory-contracts/, and this repository's own copies are the ones it runs by.
 # A missing source, or a source drifted from its dogfood copy, must fail and name the path.
-r=$(manifest_repo mf-dc-missing)
+fixture r manifest_repo mf-dc-missing
 rm -f "$r/assets/directory-contracts/specs/_archive/README.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && d1=ok || d1=no
 case "$err" in *"missing: assets/directory-contracts/specs/_archive/README.md"*) d2=ok ;; *) d2=no ;; esac
 
-r=$(manifest_repo mf-dc-drift)
+fixture r manifest_repo mf-dc-drift
 printf 'drifted\n' >> "$r/.work_logs/README.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && d3=ok || d3=no
 case "$err" in *"assets/directory-contracts/work_logs/README.md has drifted from .work_logs/README.md"*) d4=ok ;; *) d4=no ;; esac
 
-r=$(manifest_repo mf-dc-no-dogfood)
+fixture r manifest_repo mf-dc-no-dogfood
 rm -f "$r/.specs/README.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && d5=ok || d5=no
 case "$err" in *"missing: .specs/README.md"*) d6=ok ;; *) d6=no ;; esac
 
 # A release payload ships no .specs/, .work_logs/, or AGENTS.md: the sources alone are required of it.
-r=$(manifest_repo mf-dc-release)
+fixture r manifest_repo mf-dc-release
 rm -r "$r/.specs" "$r/.work_logs" "$r/AGENTS.md"
 out=$(run_manifest "$r"); [ "$out" = "0" ] && d7=ok || d7=no
 rm -f "$r/assets/directory-contracts/work_logs/README.md"
@@ -10698,25 +10744,25 @@ case "$out:$err" in 1:*"missing: assets/directory-contracts/work_logs/README.md"
 # plugin content; this repository's is under .claude/. Either coming back must fail a turn
 # here, because `claude plugin validate` is too slow to sit on the Validators line.
 
-r=$(manifest_repo mf-agents-dir)
+fixture r manifest_repo mf-agents-dir
 mkdir -p "$r/agents/ts-reviewer/rules"; printf '# Rulebook\n' > "$r/agents/ts-reviewer/rules/types-and-style.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && a1=ok || a1=no
 case "$err" in *"agents/ exists at the plugin root"*) a2=ok ;; *) a2=no ;; esac
 
 # An empty agents/ is still the directory both harnesses scan: the next file lands registered.
-r=$(manifest_repo mf-agents-empty)
+fixture r manifest_repo mf-agents-empty
 mkdir -p "$r/agents"
 out=$(run_manifest "$r"); [ "$out" = "1" ] && a3=ok || a3=no
 
-r=$(manifest_repo mf-root-claude-md)
+fixture r manifest_repo mf-root-claude-md
 printf '@AGENTS.md\n' > "$r/CLAUDE.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && a4=ok || a4=no
 case "$err" in *"CLAUDE.md exists at the plugin root"*) a5=ok ;; *) a5=no ;; esac
 
 # The same file where this repository keeps it is not at the root, and must not be asked about.
-r=$(manifest_repo mf-dot-claude-md)
+fixture r manifest_repo mf-dot-claude-md
 mkdir -p "$r/.claude"; printf '@../AGENTS.md\n' > "$r/.claude/CLAUDE.md"
 out=$(run_manifest "$r"); [ "$out" = "0" ] && a6=ok || a6=no
 
@@ -10730,45 +10776,45 @@ out=$(run_manifest "$r"); [ "$out" = "0" ] && a6=ok || a6=no
 # rulebook or the contract that gains frontmatter registers as an agent in the project's
 # directory, which is the defect #235 removed from the plugin.
 
-r=$(manifest_repo mf-rv-nofm)
+fixture r manifest_repo mf-rv-nofm
 printf '# ts-reviewer\n\nNo frontmatter.\n' > "$r/reviewers/ts-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f1=ok || f1=no
 case "$err" in *"reviewers/ts-reviewer.md"*"no frontmatter"*) f2=ok ;; *) f2=no ;; esac
 
-r=$(manifest_repo mf-rv-name)
+fixture r manifest_repo mf-rv-name
 sed 's/^name: python-reviewer$/name: py-reviewer/' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f3=ok || f3=no
 case "$err" in *"reviewers/python-reviewer.md"*"py-reviewer"*) f4=ok ;; *) f4=no ;; esac
 
-r=$(manifest_repo mf-rv-nodesc)
+fixture r manifest_repo mf-rv-nodesc
 grep -v '^description:' "$ROOT/reviewers/dart-flutter-reviewer.md" > "$r/reviewers/dart-flutter-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f5=ok || f5=no
 case "$err" in *"reviewers/dart-flutter-reviewer.md"*"description"*) f6=ok ;; *) f6=no ;; esac
 
-r=$(manifest_repo mf-rv-rulebook-fm)
+fixture r manifest_repo mf-rv-rulebook-fm
 { printf -- '---\nname: types-and-style\ndescription: a rulebook\n---\n'; cat "$ROOT/reviewers/ts-reviewer/rules/types-and-style.md"; } > "$r/reviewers/ts-reviewer/rules/types-and-style.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f7=ok || f7=no
 case "$err" in *"reviewers/ts-reviewer/rules/types-and-style.md"*"carries frontmatter"*) f8=ok ;; *) f8=no ;; esac
 
-r=$(manifest_repo mf-rv-contract-fm)
+fixture r manifest_repo mf-rv-contract-fm
 { printf -- '---\nname: reviewer-contract\n---\n'; cat "$ROOT/reviewers/_shared/reviewer-contract.md"; } > "$r/reviewers/_shared/reviewer-contract.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f9=ok || f9=no
 case "$err" in *"reviewers/_shared/reviewer-contract.md"*"carries frontmatter"*) f10=ok ;; *) f10=no ;; esac
 
 # A check that found no reviewer to read has verified nothing, and must not say it passed.
-r=$(manifest_repo mf-rv-none)
+fixture r manifest_repo mf-rv-none
 rm -rf "$r/reviewers"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && f11=ok || f11=no
 case "$err" in *"no reviewer"*) f12=ok ;; *) f12=no ;; esac
 
 # The template's name is a placeholder until `init` substitutes it, and must not be compared.
-r=$(manifest_repo mf-rv-control)
+fixture r manifest_repo mf-rv-control
 out=$(run_manifest "$r"); [ "$out" = "0" ] && f13=ok || f13=no
 
 [ "$f1$f2$f3$f4$f5$f6$f7$f8$f9$f10$f11$f12$f13" = "okokokokokokokokokokokokok" ] && report "check-manifests holds a reviewer to its frontmatter and a rulebook to having none" ok \
@@ -10781,28 +10827,28 @@ out=$(run_manifest "$r"); [ "$out" = "0" ] && f13=ok || f13=no
 # `subagent: true`, `mainAgent: false`, `tools: [read_file, run_command, manage_task]`, exclude
 # `view_file` and every write or subagent tool, and leave every body byte after `---` untouched.
 mf362_bad=""
-r=$(manifest_repo mf-rv-notools); grep -v '^tools:' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
+fixture r manifest_repo mf-rv-notools; grep -v '^tools:' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"reviewers/python-reviewer.md"*"tools"*) ;; *) mf362_bad="${mf362_bad}cc-tools=$out " ;; esac
 
-r=$(manifest_repo mf-rv-nomodel); grep -v '^model:' "$ROOT/reviewers/_template/reviewer.md" > "$r/reviewers/_template/reviewer.md"
+fixture r manifest_repo mf-rv-nomodel; grep -v '^model:' "$ROOT/reviewers/_template/reviewer.md" > "$r/reviewers/_template/reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"reviewers/_template/reviewer.md"*"model"*) ;; *) mf362_bad="${mf362_bad}tpl-model=$out " ;; esac
 
-r=$(manifest_repo mf-rv-dogfood); sed 's/^tools: .*/tools: [read_file, run_command, manage_task]/' "$ROOT/.claude/agents/gate-sdd-reviewer.md" > "$r/.claude/agents/gate-sdd-reviewer.md"
+fixture r manifest_repo mf-rv-dogfood; sed 's/^tools: .*/tools: [read_file, run_command, manage_task]/' "$ROOT/.claude/agents/gate-sdd-reviewer.md" > "$r/.claude/agents/gate-sdd-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*".claude/agents/gate-sdd-reviewer.md"*"tools"*) ;; *) mf362_bad="${mf362_bad}dogfood-tools=$out " ;; esac
 
-r=$(manifest_repo mf-rv-noupgrade); rm -f "$r/assets/upgrade-install.py"
+fixture r manifest_repo mf-rv-noupgrade; rm -f "$r/assets/upgrade-install.py"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"upgrade-install.py"*) ;; *) mf362_bad="${mf362_bad}missing-upgrade=$out " ;; esac
 
-r=$(manifest_repo mf-rv-space-delim); sed '1s/^---$/--- /' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
+fixture r manifest_repo mf-rv-space-delim; sed '1s/^---$/--- /' "$ROOT/reviewers/python-reviewer.md" > "$r/reviewers/python-reviewer.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"Traceback"*) mf362_bad="${mf362_bad}space-delim=traceback " ;; 1:*"reviewers/python-reviewer.md"*) ;; *) mf362_bad="${mf362_bad}space-delim=$out " ;; esac
 
 for label in scalar nosubagent maintrue norun viewfile writefile subagenttool bodydrift; do
-  r=$(manifest_repo "mf-rv-ag-$label")
+  fixture r manifest_repo "mf-rv-ag-$label"
   python3 - "$r/assets/upgrade-install.py" "$label" <<'PYM'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); kind = sys.argv[2]; t = p.read_text()
@@ -10830,7 +10876,7 @@ done
 # for steering digest injection. Omitting PreInvocation, or writing it in tool-style nested
 # form, must fail closed.
 
-r=$(manifest_repo mf-missing-preinv)
+fixture r manifest_repo mf-missing-preinv
 python3 -c "
 import json
 p = '$r/hooks/templates/antigravity.hooks.json'
@@ -10843,7 +10889,7 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] && c7=ok || c7=no
 case "$err" in *"Antigravity hooks template is missing PreInvocation"*|*"hook events differ"*) c8=ok ;; *) c8=no ;; esac
 
-r=$(manifest_repo mf-nested-preinv)
+fixture r manifest_repo mf-nested-preinv
 python3 -c "
 import json
 p = '$r/hooks/templates/antigravity.hooks.json'
@@ -10865,7 +10911,7 @@ case "$err" in *"antigravity PreInvocation: non-tool events need the flat {type,
 # holds the template: a mutation of each must fail, naming the group and what is wrong.
 # $1 = name, $2 = a python statement over the template loaded as `d`.
 mutate_agy_template() {
-  r=$(manifest_repo "$1")
+  fixture r manifest_repo "$1"
   python3 -c "
 import json, sys
 p = sys.argv[1]
@@ -10878,22 +10924,22 @@ json.dump(d, open(p, 'w'), indent=2)
 fc_hook="d['gate-sdd-fast-check']['PostToolUse'][0]"
 
 # 379. #324 AC3 — the matcher widened back to ".*": the fast check runs after every read again.
-r=$(mutate_agy_template mf-fc-matcher "$fc_hook['matcher'] = '.*'")
+fixture r mutate_agy_template mf-fc-matcher "$fc_hook['matcher'] = '.*'"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] && case "$err" in *"gate-sdd-fast-check PostToolUse: the matcher"*) c1=ok ;; *) c1=no ;; esac || c1=no
 
 # 380. #324 AC3 — the envelope dropped: the check's stdout is the hook's result again.
-r=$(mutate_agy_template mf-fc-bare "$fc_hook['hooks'][0]['command'] = 'cd \"\$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && {{FAST_CHECK}}'")
+fixture r mutate_agy_template mf-fc-bare "$fc_hook['hooks'][0]['command'] = 'cd \"\$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && {{FAST_CHECK}}'"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] && case "$err" in *"gate-sdd-fast-check PostToolUse: the command"*) c2=ok ;; *) c2=no ;; esac || c2=no
 
 # 381. #324 AC3, AC4 — the fast check moved back into the gates' group, under their one switch.
-r=$(mutate_agy_template mf-fc-in-gates "d['gate-sdd']['PostToolUse'] = d.pop('gate-sdd-fast-check')['PostToolUse']")
+fixture r mutate_agy_template mf-fc-in-gates "d['gate-sdd']['PostToolUse'] = d.pop('gate-sdd-fast-check')['PostToolUse']"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] && case "$err" in *"gate-sdd: PostToolUse"*) c3=ok ;; *) c3=no ;; esac || c3=no
 
 # 382. #324 AC3 — a group shipped switched off: on the gates' group, no gate runs anywhere.
-r=$(mutate_agy_template mf-gates-off "d['gate-sdd']['enabled'] = False")
+fixture r mutate_agy_template mf-gates-off "d['gate-sdd']['enabled'] = False"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] && case "$err" in *'gate-sdd: "enabled"'*) c4=ok ;; *) c4=no ;; esac || c4=no
 
@@ -10930,7 +10976,7 @@ cmd=$(cc_fast_cmd 'echo STEP-ONE; exit 3; echo NEVER')
      "fail-exit2=$c1 output-on-stderr=$c2 pass-exit0-quiet=$c3 compound-exit=$c4 (command: $cmd)"
 
 # 384. #324 AC8 — the same envelope held by check-manifests, which reads the template itself.
-r=$(manifest_repo mf-cc-bare)
+fixture r manifest_repo mf-cc-bare
 python3 -c "
 import json, sys
 p = sys.argv[1]
@@ -10946,7 +10992,7 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 # 391. #324 review round 1, LOW — the group rule compared only the template's object members, so a
 #      stray scalar at its root, such as `"enabled": false` written beside the groups rather than in
 #      one, passed "exactly these groups" unseen. Every top-level key is a group or an error.
-r=$(mutate_agy_template mf-root-scalar "d['enabled'] = False")
+fixture r mutate_agy_template mf-root-scalar "d['enabled'] = False"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] && case "$err" in *"the template's groups are"*"enabled"*) c1=ok ;; *) c1=no ;; esac || c1=no
 [ "$c1" = ok ] && report "check-manifests fails a stray key at the Antigravity template's root" ok \
@@ -10956,7 +11002,7 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 #      marker. On main there is no marker to lose and the check says nothing.
 gbh_res=''
 for i in 0 1; do
-  r=$(mutate_agy_template "mf-marker-$i" "e = d['gate-sdd']['Stop'][$i]; e['command'] = e['command'].replace('GATE_SDD_HARNESS=antigravity ', '')")
+  fixture r mutate_agy_template "mf-marker-$i" "e = d['gate-sdd']['Stop'][$i]; e['command'] = e['command'].replace('GATE_SDD_HARNESS=antigravity ', '')"
   out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
   [ "$out" = 1 ] && case "$err" in *"GATE_SDD_HARNESS=antigravity"*) gbh_res="$gbh_res ok" ;; *) gbh_res="$gbh_res stop$i" ;; esac || gbh_res="$gbh_res stop$i=$out"
 done
@@ -10975,20 +11021,20 @@ done
 # it. The control half above already proves a present pair passes. #39.
 run_manifest_out() { ( cd "$1" && python3 scripts/check-manifests.py >"$TMP/mfout" 2>"$TMP/mferr"; printf '%s' "$?" ) }
 
-r=$(manifest_repo mf-no-agy-template); rm -f "$r/hooks/templates/antigravity.hooks.json"
+fixture r manifest_repo mf-no-agy-template; rm -f "$r/hooks/templates/antigravity.hooks.json"
 out=$(run_manifest_out "$r")
 [ "$out" = "1" ] && c0=ok || c0=no
 case "$(cat "$TMP/mfout")" in *"both manifests agree"*) c1=no ;; *) c1=ok ;; esac
 case "$(cat "$TMP/mferr")" in *"antigravity.hooks.json"*) c2=ok ;; *) c2=no ;; esac
 
-r=$(manifest_repo mf-no-cc-template); rm -f "$r/hooks/templates/claude-code.settings.json"
+fixture r manifest_repo mf-no-cc-template; rm -f "$r/hooks/templates/claude-code.settings.json"
 out=$(run_manifest_out "$r")
 [ "$out" = "1" ] && c3=ok || c3=no
 case "$(cat "$TMP/mferr")" in *"claude-code.settings.json"*) c4=ok ;; *) c4=no ;; esac
 
 # Present and unreadable, which `is_file()` cannot tell from present and fine, and which
 # reached the same success line by a second route: read_text() raising inside load().
-r=$(manifest_repo mf-unread-template)
+fixture r manifest_repo mf-unread-template
 chmod 000 "$r/hooks/templates/antigravity.hooks.json" 2>/dev/null
 if cat "$r/hooks/templates/antigravity.hooks.json" >/dev/null 2>&1; then
   chmod 644 "$r/hooks/templates/antigravity.hooks.json" 2>/dev/null
@@ -11007,14 +11053,14 @@ fi
 # `json.loads("null")` returns None and raises nothing, so load() hands back the same sentinel
 # as a failed read with NOTHING recorded in errors — and a sentinel test then skips the
 # comparison and falls through to the success line. AC3's defect reached through AC3's fix.
-r=$(manifest_repo mf-null-template); printf 'null\n' > "$r/hooks/templates/antigravity.hooks.json"
+fixture r manifest_repo mf-null-template; printf 'null\n' > "$r/hooks/templates/antigravity.hooks.json"
 out=$(run_manifest_out "$r")
 [ "$out" = "1" ] && c7=ok || c7=no
 case "$(cat "$TMP/mfout")" in *"both manifests agree"*) c8=no ;; *) c8=ok ;; esac
 
 # Valid JSON that is not an object. `or {}` used to normalise this into a named event
 # mismatch; dropping it leaves .get() to raise, and a traceback is not a diagnosis.
-r=$(manifest_repo mf-list-template); printf '[]\n' > "$r/hooks/templates/claude-code.settings.json"
+fixture r manifest_repo mf-list-template; printf '[]\n' > "$r/hooks/templates/claude-code.settings.json"
 out=$(run_manifest_out "$r")
 [ "$out" = "1" ] && c9=ok || c9=no
 case "$(cat "$TMP/mferr")" in *Traceback*) c10=no ;; *"not an object"*) c10=ok ;; *) c10=no ;; esac
@@ -11029,7 +11075,7 @@ case "$(cat "$TMP/mferr")" in *Traceback*) c10=no ;; *"not an object"*) c10=ok ;
 #      shipped passes before and after. The old guard knew nothing about the file and exited 0 on
 #      every fixture 211–214 builds, so those cases were red against it; they are what AC8 means
 #      by covered.
-r=$(manifest_repo mf-hooks-control)
+fixture r manifest_repo mf-hooks-control
 out=$(run_manifest "$r"); [ "$out" = "0" ] && report "check-manifests accepts the plugin's hooks file as shipped" ok \
   || report "check-manifests accepts the plugin's hooks file as shipped" no "exit=$out: $(cat "$TMP/mferr" | tr '\n' ';' | head -c 300)"
 
@@ -11037,10 +11083,10 @@ out=$(run_manifest "$r"); [ "$out" = "0" ] && report "check-manifests accepts th
 #      location, merged with the declared path and inside the directory Antigravity loads; a
 #      root hooks.json is Antigravity's own plugin location. Either carries Claude Code's nested
 #      Stop shape into a file Antigravity parses, which invalidates its whole hooks file.
-r=$(manifest_repo mf-stray-hooks); cp "$r/.claude-plugin/hooks.json" "$r/hooks/hooks.json" 2>/dev/null || printf '{}' > "$r/hooks/hooks.json"
+fixture r manifest_repo mf-stray-hooks; cp "$r/.claude-plugin/hooks.json" "$r/hooks/hooks.json" 2>/dev/null || printf '{}' > "$r/hooks/hooks.json"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr"); [ "$out" = "1" ] && a=ok || a=no
 case "$err" in *"hooks/hooks.json"*) a2=ok ;; *) a2=no ;; esac
-r=$(manifest_repo mf-root-hooks); printf '{}' > "$r/hooks.json"
+fixture r manifest_repo mf-root-hooks; printf '{}' > "$r/hooks.json"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr"); [ "$out" = "1" ] && b=ok || b=no
 case "$err" in *"hooks.json exists at the plugin root"*) b2=ok ;; *) b2=no ;; esac
 [ "$a$a2$b$b2" = "okokokok" ] && report "check-manifests fails on a hooks.json where Antigravity would read it" ok \
@@ -11049,29 +11095,29 @@ case "$err" in *"hooks.json exists at the plugin root"*) b2=ok ;; *) b2=no ;; es
 # 212. The file and the field. Absent file: the plugin ships no gates on Claude Code, which is
 #      the install-level fail-open. Field absent while the file exists: unregistered, same
 #      result. Field naming a missing file, or a file that is not a JSON object: the same.
-r=$(manifest_repo mf-no-hooks-file); rm -f "$r/.claude-plugin/hooks.json"
+fixture r manifest_repo mf-no-hooks-file; rm -f "$r/.claude-plugin/hooks.json"
 out=$(run_manifest "$r"); [ "$out" = "1" ] && a=ok || a=no
-r=$(manifest_repo mf-no-hooks-field)
+fixture r manifest_repo mf-no-hooks-field
 python3 - "$r/.claude-plugin/plugin.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p)); d.pop("hooks", None); json.dump(d, open(p, "w"), indent=2)
 PYX
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr"); [ "$out" = "1" ] && b=ok || b=no
 case "$err" in *'"hooks"'*) b2=ok ;; *) b2=no ;; esac
-r=$(manifest_repo mf-hooks-field-missing-file)
+fixture r manifest_repo mf-hooks-field-missing-file
 python3 - "$r/.claude-plugin/plugin.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p)); d["hooks"] = "./.claude-plugin/nowhere.json"; json.dump(d, open(p, "w"), indent=2)
 PYX
 out=$(run_manifest "$r"); [ "$out" = "1" ] && c=ok || c=no
-r=$(manifest_repo mf-hooks-not-object); printf '[]' > "$r/.claude-plugin/hooks.json"
+fixture r manifest_repo mf-hooks-not-object; printf '[]' > "$r/.claude-plugin/hooks.json"
 out=$(run_manifest "$r"); [ "$out" = "1" ] && d=ok || d=no
 [ "$a$b$b2$c$d" = "okokokokok" ] && report "check-manifests requires the hooks file, and the manifest field that names it" ok \
   || report "check-manifests requires the hooks file, and the manifest field that names it" no "no-file=$a no-field=$b named=$b2 field-dangling=$c not-object=$d"
 
 # 213. A command that names a script the plugin does not ship. The file is read by Claude
 #      Code and run by nobody until a turn ends, so a typo here is a gate that exits 127.
-r=$(manifest_repo mf-hooks-missing-script)
+fixture r manifest_repo mf-hooks-missing-script
 python3 - "$r/.claude-plugin/hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p))
@@ -11091,14 +11137,14 @@ case "$err" in *"nothing.sh"*) a2=ok ;; *) a2=no ;; esac
 #      template as the two templates paired before. Drop Stop from the plugin file and the
 #      Claude Code side enforces less than Antigravity's; drop SessionStart and the digest
 #      has no event.
-r=$(manifest_repo mf-hooks-no-stop)
+fixture r manifest_repo mf-hooks-no-stop
 python3 - "$r/.claude-plugin/hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p)); d["hooks"].pop("Stop"); json.dump(d, open(p, "w"), indent=2)
 PYX
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr"); [ "$out" = "1" ] && a=ok || a=no
 case "$err" in *"hook events differ"*) a2=ok ;; *) a2=no ;; esac
-r=$(manifest_repo mf-hooks-no-start)
+fixture r manifest_repo mf-hooks-no-start
 python3 - "$r/.claude-plugin/hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p)); d["hooks"].pop("SessionStart"); json.dump(d, open(p, "w"), indent=2)
@@ -11109,7 +11155,7 @@ case "$err" in *"SessionStart"*) b2=ok ;; *) b2=no ;; esac
 #      review gate is declared, so a Stop that kept quality-gate.sh and lost review-gate.sh
 #      shipped the review gate to no Claude Code project while the event set still matched.
 #      Review round 1's MEDIUM.
-r=$(manifest_repo mf-hooks-one-gate)
+fixture r manifest_repo mf-hooks-one-gate
 python3 - "$r/.claude-plugin/hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p))
@@ -11120,7 +11166,7 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr"); [ "$out" = "1" ] && c=ok || c
 case "$err" in *"review-gate.sh"*) c2=ok ;; *) c2=no ;; esac
 #      Both directions: the Antigravity template is the only place ITS gates are declared, so
 #      a review-gate.sh lost from its Stop must fail the same way. Review round 2.
-r=$(manifest_repo mf-agy-one-gate)
+fixture r manifest_repo mf-agy-one-gate
 python3 - "$r/hooks/templates/antigravity.hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p))
@@ -11133,7 +11179,7 @@ case "$err" in *"review-gate.sh"*) d2=ok ;; *) d2=no ;; esac
 #      And every command in the plugin file goes through the wrapper: a gate run directly loses
 #      the .steering/ guard and the stand-down, and every project on the machine gets the
 #      gate's bootstrap block at Stop. Review round 2.
-r=$(manifest_repo mf-no-wrapper)
+fixture r manifest_repo mf-no-wrapper
 python3 - "$r/.claude-plugin/hooks.json" <<'PYX'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p))
@@ -11172,7 +11218,7 @@ PYX
 #      settings".
 bad=""; n=0
 while read -r f g t c; do
-  n=$((n + 1)); r=$(manifest_repo "mf-timeout-$n"); mf_timeout "$r/$f" "$g" "$t"
+  n=$((n + 1)); fixture r manifest_repo "mf-timeout-$n"; mf_timeout "$r/$f" "$g" "$t"
   out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
   [ "$out" = 1 ] || bad="$bad[$f: exit=$out] "
   case "$err" in *"$f"*"$g"*"$t"*"$c"*) ;; *) bad="$bad[$f: $(printf '%s' "$err" | tr '\n' ';' | head -c 240)] " ;; esac
@@ -11188,10 +11234,10 @@ EOF
 #      repository; a release payload, which ships no `.specs/`, `.work_logs/` or `.claude/`, passes
 #      without it, as it passes without the directory contracts' dogfood. RED-CAPABLE under "skip a
 #      file that is not there".
-r=$(manifest_repo mf-no-settings); rm -f "$r/.claude/settings.json"
+fixture r manifest_repo mf-no-settings; rm -f "$r/.claude/settings.json"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$out:$err" in 1:*"missing: .claude/settings.json"*) a=ok ;; *) a="no(exit=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200))" ;; esac
-r=$(manifest_repo mf-release-no-settings); rm -r "$r/.claude" "$r/.specs" "$r/.work_logs" "$r/AGENTS.md"
+fixture r manifest_repo mf-release-no-settings; rm -r "$r/.claude" "$r/.specs" "$r/.work_logs" "$r/AGENTS.md"
 out=$(run_manifest "$r"); [ "$out" = 0 ] && b=ok || b="no(exit=$out: $(tr '\n' ';' < "$TMP/mferr" | head -c 200))"
 [ "$a$b" = "okok" ] && report "check-manifests requires this repository's settings, and not of a release payload" ok \
   || report "check-manifests requires this repository's settings, and not of a release payload" no "dogfood=$a release=$b"
@@ -11202,7 +11248,7 @@ out=$(run_manifest "$r"); [ "$out" = 0 ] && b=ok || b="no(exit=$out: $(tr '\n' '
 #      not a dict", which exits 0 in silence.
 bad=""
 for j in '[]' 'null'; do
-  r=$(manifest_repo "mf-settings-$j"); printf '%s\n' "$j" > "$r/.claude/settings.json"
+  fixture r manifest_repo "mf-settings-$j"; printf '%s\n' "$j" > "$r/.claude/settings.json"
   out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
   case "$out:$err" in "1:"*".claude/settings.json"*"not an object"*) ;; *) bad="$bad[$j: exit=$out $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 done
@@ -11215,11 +11261,11 @@ done
 #      under "a literal 600 in check-manifests.py".
 bad=""
 for c in _gate_qg_ceiling _gate_rg_ceiling; do
-  r=$(manifest_repo "mf-noconst-$c"); sed "/^$c=/d" "$r/hooks/gate-lib.sh" > "$r/lib.tmp" && mv "$r/lib.tmp" "$r/hooks/gate-lib.sh"
+  fixture r manifest_repo "mf-noconst-$c"; sed "/^$c=/d" "$r/hooks/gate-lib.sh" > "$r/lib.tmp" && mv "$r/lib.tmp" "$r/hooks/gate-lib.sh"
   out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
   case "$out:$err" in 1:*"$c"*) ;; *) bad="$bad[$c: exit=$out: $(printf '%s' "$err" | tr '\n' ';' | head -c 200)] " ;; esac
 done
-r=$(manifest_repo mf-moved-ceiling); sed 's/^_gate_qg_ceiling=600$/_gate_qg_ceiling=601/' "$r/hooks/gate-lib.sh" > "$r/lib.tmp" && mv "$r/lib.tmp" "$r/hooks/gate-lib.sh"
+fixture r manifest_repo mf-moved-ceiling; sed 's/^_gate_qg_ceiling=600$/_gate_qg_ceiling=601/' "$r/hooks/gate-lib.sh" > "$r/lib.tmp" && mv "$r/lib.tmp" "$r/hooks/gate-lib.sh"
 grep -q '^_gate_qg_ceiling=601$' "$r/hooks/gate-lib.sh" || bad="$bad[the fixture's library has no _gate_qg_ceiling=600 to move] "
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = 1 ] || bad="$bad[moved: exit=$out] "
@@ -11256,11 +11302,11 @@ leak_repo() {  # $1 = name. A git repo holding only the guard's own copy, which 
   cp "$ROOT"/scripts/git-hooks/*.sh "$r/scripts/git-hooks/"
   ( cd "$r" && git init -q -b main && git config user.email t@t && git config user.name t \
     && mkdir -p .git/info .git/hooks && printf 'scripts/git-hooks/\n' >> .git/info/exclude \
-    && git add -A && git commit -qm init \
-    && for lk_h in scripts/git-hooks/*.sh; do
-         lk_h=${lk_h##*/}; lk_h=${lk_h%.sh}
-         [ "$lk_h" = shim ] || { cp scripts/git-hooks/shim.sh ".git/hooks/$lk_h" && chmod +x ".git/hooks/$lk_h"; }
-       done ) >/dev/null 2>&1
+    && git add -A && git commit -qm init ) >/dev/null 2>&1
+  for lk_h in "$r"/scripts/git-hooks/*.sh; do
+    lk_h=${lk_h##*/}; lk_h=${lk_h%.sh}
+    if [ "$lk_h" != shim ]; then cp "$r/scripts/git-hooks/shim.sh" "$r/.git/hooks/$lk_h"; chmod +x "$r/.git/hooks/$lk_h"; fi
+  done
   echo "$r"
 }
 # Every run gets a synthetic pattern file and a HOME under $TMP, so no case reads the list of
@@ -11282,7 +11328,7 @@ run_leak() {  # $1 = repo; $2 = the pattern file, `-` to name none; $3 = HOME; $
 }
 
 # An empty work-set takes the guard's copy out of it: untracked, and ignored (#357).
-r=$(leak_repo lkg-empty)
+fixture r leak_repo lkg-empty
 ( cd "$r" && git rm -q --cached scripts/check-leakage.sh && mkdir -p .git/info \
   && printf 'scripts/\n' >> .git/info/exclude ) >/dev/null 2>&1
 out=$(run_leak "$r")
@@ -11291,14 +11337,14 @@ case "$(cat "$TMP/lkout")" in *clean*) c1=no ;; *) c1=ok ;; esac
 
 # The control, and the half that stops the fix from being "fail whenever it saw nothing":
 # readable files, nothing private, clean and green — and now saying how many it read.
-r=$(leak_repo lkg-clean); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-clean; printf 'nothing to see\n' > "$r/note.md"
 out=$(run_leak "$r")
 [ "$out" = "0" ] && c2=ok || c2=no
 case "$(cat "$TMP/lkout")" in *"2 file(s) scanned"*) c3=ok ;; *) c3=no ;; esac
 
 # A file in the work-set it cannot open: `xargs grep … 2>/dev/null` swallowed the
 # "Permission denied" and the scan went round it in silence.
-r=$(leak_repo lkg-unread); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-unread; printf 'nothing to see\n' > "$r/note.md"
 chmod 000 "$r/note.md" 2>/dev/null
 if cat "$r/note.md" >/dev/null 2>&1; then
   chmod 644 "$r/note.md" 2>/dev/null
@@ -11315,7 +11361,7 @@ fi
 # file is in the work-set of every real run, so a pattern spelled literally here would make the
 # guard fire on the suite that tests it. `ADR-%s` does not match \bADR-[0-9]{4} — prefix and
 # digits only meet inside the fixture.
-r=$(leak_repo lkg-hit); printf 'see ADR-%s for the rationale\n' 0001 > "$r/doc.md"
+fixture r leak_repo lkg-hit; printf 'see ADR-%s for the rationale\n' 0001 > "$r/doc.md"
 out=$(run_leak "$r")
 [ "$out" = "1" ] && c6=ok || c6=no
 grep -Fxq -e 'LEAK [public] doc.md line(s): 1' "$TMP/lkerr" && c7=ok || c7=no
@@ -11329,7 +11375,7 @@ grep -Fxq -e 'LEAK [public] doc.md line(s): 1' "$TMP/lkerr" && c7=ok || c7=no
 # and is then split by xargs into two paths matching nothing — `clean — N file(s) scanned`
 # printed over N-1 files actually read, which is AC4's promise broken by AC4's own fix.
 odd=$(printf 'caf\303\251')     # UTF-8 e-acute; constructed so this file stays ASCII
-r=$(leak_repo lkg-odd-names)
+fixture r leak_repo lkg-odd-names
 printf 'nothing to see\n' > "$r/$odd.md"
 printf 'nothing to see\n' > "$r/my file.md"
 out=$(run_leak "$r")
@@ -11338,9 +11384,9 @@ case "$(cat "$TMP/lkout")" in *"3 file(s) scanned"*) c9=ok ;; *) c9=no ;; esac
 
 # Counted is not scanned. Plant a real hit in each odd path: if either is only counted, the
 # guard stays green and the count keeps saying it read them.
-r=$(leak_repo lkg-odd-hit); printf 'see ADR-%s\n' 0001 > "$r/my file.md"
+fixture r leak_repo lkg-odd-hit; printf 'see ADR-%s\n' 0001 > "$r/my file.md"
 out=$(run_leak "$r"); [ "$out" = "1" ] && c10=ok || c10=no
-r=$(leak_repo lkg-odd-hit2); printf 'see ADR-%s\n' 0001 > "$r/$odd.md"
+fixture r leak_repo lkg-odd-hit2; printf 'see ADR-%s\n' 0001 > "$r/$odd.md"
 out=$(run_leak "$r"); [ "$out" = "1" ] && c11=ok || c11=no
 
 # A path beginning with `-`. git does not C-quote it, so it passes every test above, is
@@ -11350,7 +11396,7 @@ out=$(run_leak "$r"); [ "$out" = "1" ] && c11=ok || c11=no
 # RED-CAPABLE by restoring scripts/check-leakage.sh as at 912b6ba: this half goes red there
 # — BSD getopt_long permutes, so `grep -HnE PAT -dash.md` parses `-d ash.md` and the planted
 # hit is never seen — while the rest of the suite stays green.
-r=$(leak_repo lkg-dash); printf 'see ADR-%s\n' 0001 > "$r/-dash.md"
+fixture r leak_repo lkg-dash; printf 'see ADR-%s\n' 0001 > "$r/-dash.md"
 out=$(run_leak "$r"); [ "$out" = "1" ] && c12=ok || c12=no
 
 # A tracked path that is not on disk. `--cached` lists INDEX entries and filters on neither
@@ -11359,7 +11405,7 @@ out=$(run_leak "$r"); [ "$out" = "1" ] && c12=ok || c12=no
 # turn saying "fix the permissions" about it. Absent and unreadable are different states: this
 # issue's own subject, one level down inside its own fix. It is a count, never a failure.
 # RED-CAPABLE at the same commit: all three halves go red there, the rest stays green.
-r=$(leak_repo lkg-deleted)
+fixture r leak_repo lkg-deleted
 printf 'nothing to see\n' > "$r/note.md"; printf 'nothing to see\n' > "$r/keep.md"
 ( cd "$r" && git add -A && git commit -q --no-verify -m two ) >/dev/null 2>&1
 rm "$r/note.md"
@@ -11377,7 +11423,7 @@ case "$(cat "$TMP/lkout")" in *"2 file(s) scanned"*) c15=ok ;; *) c15=no ;; esac
 # half matters separately — testing only the immediate parent misses `a/b/c.md` under a
 # mode-000 `a/`, because `[ -d a/b ]` cannot be answered either. Review round 3.
 # RED-CAPABLE at 6605fd3: all three halves go red there, the rest of the suite stays green.
-r=$(leak_repo lkg-unsearchable); mkdir -p "$r/sub/deep"
+fixture r leak_repo lkg-unsearchable; mkdir -p "$r/sub/deep"
 printf 'see ADR-%s\n' 0001 > "$r/sub/secret.md"
 printf 'see ADR-%s\n' 0001 > "$r/sub/deep/deeper.md"
 printf 'nothing to see\n' > "$r/keep.md"
@@ -11403,7 +11449,7 @@ fi
 # it, which is why nothing said so: deleting it outright left the suite green. Review round 4,
 # and the fourth consecutive round in which a fix to this file disabled the fix before it.
 # RED-CAPABLE at 7d56992: both halves go red there, the rest of the suite stays green.
-r=$(leak_repo lkg-quoted); printf 'see ADR-%s\n' 0001 > "$r/\"q\".md"
+fixture r leak_repo lkg-quoted; printf 'see ADR-%s\n' 0001 > "$r/\"q\".md"
 printf 'nothing to see\n' > "$r/keep.md"
 ( cd "$r" && git add -A && git commit -q --no-verify -m two ) >/dev/null 2>&1
 out=$(run_leak "$r")
@@ -11420,7 +11466,7 @@ case "$(cat "$TMP/lkerr")" in *"cannot be handed to grep"*) c20=ok ;; *) c20=no 
 #      and prints no pattern: the report reaches a public CI log.
 lk_fault() {  # $1 = fixture, $2 = pattern file, $3 = the fault's words, $4 = where in the file, if
               # the fault has a place. Prints ok, or what is wrong.
-  r=$(leak_repo "$1"); printf 'nothing to see\n' > "$r/note.md"
+  fixture r leak_repo "$1"; printf 'nothing to see\n' > "$r/note.md"
   out=$(run_leak "$r" "$2"); all=$(cat "$TMP/lkout" "$TMP/lkerr")
   [ "$out" = 1 ] || { printf 'exit=%s' "$out"; return; }
   case "$all" in *clean*) printf 'says clean'; return ;; esac
@@ -11467,7 +11513,7 @@ done
 #      XDG_CONFIG_HOME, else the one under HOME's .config.
 lk_plant() {  # $1 = fixture, $2 = the text planted, then run_leak's $2, $3 and $4. Prints the exit
               # status, with `+leak` after it when a line of the report starts with LEAK.
-  r=$(leak_repo "$1"); printf 'a line holding %s here\n' "$2" > "$r/note.md"
+  fixture r leak_repo "$1"; printf 'a line holding %s here\n' "$2" > "$r/note.md"
   shift 2; out=$(run_leak "$r" "$@")
   grep -q '^LEAK' "$TMP/lkerr" && out="$out+leak"
   printf '%s' "$out"
@@ -11524,24 +11570,24 @@ lk_report() {  # $1 = the exit status wanted, then each line the report must hol
   printf ok
 }
 
-r=$(leak_repo lkg-r-fail)
+fixture r leak_repo lkg-r-fail
 printf '%s\n' 'a clean line' 'a line holding Zq_Exact here' 'clean again' 'Zq_Exact and Zq_Exact' > "$r/note.md"
 out=$(run_leak "$r"); r0=$(lk_report 1 'LEAK [fail] note.md line(s): 2 4')
 
-r=$(leak_repo lkg-r-fold)
+fixture r leak_repo lkg-r-fold
 printf '%s\n' 'clean' 'clean' 'a line holding ZQ_Fold here' > "$r/note.md"
 out=$(run_leak "$r"); r1=$(lk_report 1 'LEAK [fail ignore-case] note.md line(s): 3')
 
-r=$(leak_repo lkg-r-public); printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
+fixture r leak_repo lkg-r-public; printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
 out=$(run_leak "$r"); r2=$(lk_report 1 'LEAK [public] doc.md line(s): 1')
 
-r=$(leak_repo lkg-r-warn); printf '%s\n' 'a line holding ZQ_Warn here' 'clean' > "$r/note.md"
+fixture r leak_repo lkg-r-warn; printf '%s\n' 'a line holding ZQ_Warn here' 'clean' > "$r/note.md"
 out=$(run_leak "$r"); r3=$(lk_report 0 'WARNING [warn ignore-case] note.md line(s): 1')
 case "$(cat "$TMP/lkout")" in *"2 file(s) scanned, private patterns loaded"*) r3="$r3+clean" ;; esac
 
 # Every tier in one run, in a path with a space, a path beginning with `-`, and a file grep
 # calls binary: the second read for the line numbers is handed the same odd paths.
-r=$(leak_repo lkg-r-all)
+fixture r leak_repo lkg-r-all
 printf '%s\n' 'clean' 'Zq_Exact' > "$r/my file.md"
 printf '%s\n' 'zq_FOLD' > "$r/-dash.md"
 printf '%s\n' 'clean' 'clean' 'zq_warn' "$LKG_ID" > "$r/both.md"
@@ -11552,7 +11598,7 @@ r4=$(lk_report 1 'LEAK [fail] my file.md line(s): 2' 'LEAK [fail ignore-case] -d
   'LEAK [fail] blob.bin line(s): 2')
 
 # The control: no hit says nothing on stderr, and the clean line says the private patterns ran.
-r=$(leak_repo lkg-r-clean); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-r-clean; printf 'nothing to see\n' > "$r/note.md"
 out=$(run_leak "$r")
 [ "$out" = 0 ] && [ ! -s "$TMP/lkerr" ] \
   && grep -q '2 file(s) scanned, private patterns loaded' "$TMP/lkout" && r5=ok || r5=no
@@ -11561,7 +11607,7 @@ out=$(run_leak "$r")
 # matches nothing after such a byte, which reads as no hit. Both locale names are run, since a
 # machine has one or the other, and a name it does not have is the C locale. The byte is built
 # here so this file stays ASCII (#357).
-r=$(leak_repo lkg-r-bytes); printf 'clean\na \351 Zq_Exact here\n' > "$r/latin.md"
+fixture r leak_repo lkg-r-bytes; printf 'clean\na \351 Zq_Exact here\n' > "$r/latin.md"
 r6=""
 for lk_locale in C.UTF-8 en_US.UTF-8; do
   out=$(LC_ALL=$lk_locale; export LC_ALL; run_leak "$r")
@@ -11570,7 +11616,7 @@ done
 
 # Every tier after such a byte, in one run. A file's lines found as text and as bytes are one
 # list in number order: lines 1, 10 and 11 are found both ways and named once, line 3 as bytes.
-r=$(leak_repo lkg-r-bytes-all)
+fixture r leak_repo lkg-r-bytes-all
 { printf 'Zq_Exact\nclean\n\351 Zq_Exact\n'; printf '%s\n' clean clean clean clean clean clean
   printf 'Zq_Exact \351\nZq_Exact\n'; } > "$r/mixed.md"
 printf '\351 ZQ_Fold\n' > "$r/fold.md"
@@ -11593,25 +11639,25 @@ done
 #      too. Every file is committed, so the listing is the index in its sorted order.
 lk_commit() { ( cd "$1" && git add -A && git commit -q --no-verify -m two ) >/dev/null 2>&1; }
 
-r=$(leak_repo lkg-n-fail); mkdir -p "$r/sub"
+fixture r leak_repo lkg-n-fail; mkdir -p "$r/sub"
 for f in Zq_Exact.txt a.md b.md sub/a-Zq_Exact-b.md; do printf 'nothing to see\n' > "$r/$f"; done
 lk_commit "$r"
 out=$(run_leak "$r"); n0=$(lk_report 1 'LEAK [fail] path number(s) in the listing: 1 5')
 case "$(cat "$TMP/lkout" "$TMP/lkerr")" in *sub/*) n0="$n0+named" ;; esac
 grep -q 'git ls-files --cached --others --exclude-standard' "$TMP/lkerr" || n0="$n0+no-listing-command"
 
-r=$(leak_repo lkg-n-warn); printf 'nothing to see\n' > "$r/ZQ_Warn.md"
+fixture r leak_repo lkg-n-warn; printf 'nothing to see\n' > "$r/ZQ_Warn.md"
 lk_commit "$r"
 out=$(run_leak "$r"); n1=$(lk_report 0 'WARNING [warn ignore-case] path number(s) in the listing: 1')
 
-r=$(leak_repo lkg-n-both); printf '%s\n' 'clean' 'a line holding ZQ_Warn here' > "$r/a-zq_FOLD.md"
+fixture r leak_repo lkg-n-both; printf '%s\n' 'clean' 'a line holding ZQ_Warn here' > "$r/a-zq_FOLD.md"
 lk_commit "$r"
 out=$(run_leak "$r")
 n2=$(lk_report 1 'LEAK [fail ignore-case] path number(s) in the listing: 1' \
   'WARNING [warn ignore-case] path number 1 in the listing, line(s): 2')
 
 # An index entry with no working-tree file still has a name, and the name is still in the index.
-r=$(leak_repo lkg-n-absent)
+fixture r leak_repo lkg-n-absent
 printf 'nothing to see\n' > "$r/Zq_Exact.md"; printf 'nothing to see\n' > "$r/keep.md"
 lk_commit "$r"; rm "$r/Zq_Exact.md"
 out=$(run_leak "$r"); n3=$(lk_report 1 'LEAK [fail] path number(s) in the listing: 1')
@@ -11623,7 +11669,7 @@ out=$(run_leak "$r"); n3=$(lk_report 1 'LEAK [fail] path number(s) in the listin
 # in the index, because a filesystem may refuse the name, and the byte is built here so this
 # file stays ASCII.
 lk_bytes=$(printf 'a-\351-Zq_Exact.md')
-r=$(leak_repo lkg-n-bytes)
+fixture r leak_repo lkg-n-bytes
 ( cd "$r" && git update-index --add --cacheinfo "100644,$(git hash-object -w scripts/check-leakage.sh),$lk_bytes" \
   && git commit -q --no-verify -m two ) >/dev/null 2>&1
 n4=""
@@ -11633,7 +11679,7 @@ for lk_locale in C.UTF-8 en_US.UTF-8; do
 done
 
 # And where the filesystem takes the name, a hit inside that file is located by the position too.
-r=$(leak_repo lkg-n-bytes-file)
+fixture r leak_repo lkg-n-bytes-file
 if ( printf 'a line holding ZQ_Warn here\n' > "$r/$lk_bytes" ) 2>/dev/null && [ -e "$r/$lk_bytes" ]; then
   lk_commit "$r"
   n5=""
@@ -11658,13 +11704,13 @@ lk_refusal() {  # $1 = the refusal's words, $2 = the entry it still names. Reads
   grep -q 'git ls-files --cached --others --exclude-standard' "$TMP/lkerr" || printf '+no-listing-command'
 }
 
-r=$(leak_repo lkg-n-quoted)
+fixture r leak_repo lkg-n-quoted
 printf 'nothing to see\n' > "$r/a\"Zq_Exact.md"; printf 'nothing to see\n' > "$r/b\"plain.md"
 lk_commit "$r"
 out=$(run_leak "$r")
 n6="$(lk_report 1 'LEAK [fail] path number(s) in the listing: 1')$(lk_refusal 'cannot be handed to grep' '"b\"plain.md"')"
 
-r=$(leak_repo lkg-n-unread)
+fixture r leak_repo lkg-n-unread
 printf 'nothing to see\n' > "$r/a-Zq_Exact.md"; printf 'nothing to see\n' > "$r/b-plain.md"
 lk_commit "$r"; chmod 000 "$r/a-Zq_Exact.md" "$r/b-plain.md" 2>/dev/null
 if cat "$r/b-plain.md" >/dev/null 2>&1; then
@@ -11684,14 +11730,14 @@ chmod 644 "$r/a-Zq_Exact.md" "$r/b-plain.md" 2>/dev/null
 # 425. #357 — the guard scans its own text like any other file, so a private word written back
 #      into the script is caught, in the private tiers and in the public one.
 lk_lines=$(wc -l < "$ROOT/scripts/check-leakage.sh"); lk_lines=$((lk_lines + 1))
-r=$(leak_repo lkg-self); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-self; printf 'nothing to see\n' > "$r/note.md"
 printf '# %s\n' 'Zq_Exact' >> "$r/scripts/check-leakage.sh"
 out=$(run_leak "$r"); g0=$(lk_report 1 "LEAK [fail] scripts/check-leakage.sh line(s): $lk_lines")
-r=$(leak_repo lkg-self-public); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-self-public; printf 'nothing to see\n' > "$r/note.md"
 printf '# see %s\n' "$LKG_ID" >> "$r/scripts/check-leakage.sh"
 out=$(run_leak "$r"); g1=$(lk_report 1 "LEAK [public] scripts/check-leakage.sh line(s): $lk_lines")
 # And the copy as shipped is clean: the public tier's own expression does not match itself.
-r=$(leak_repo lkg-self-clean)
+fixture r leak_repo lkg-self-clean
 out=$(run_leak "$r")
 [ "$out" = 0 ] && grep -q '1 file(s) scanned, private patterns loaded' "$TMP/lkout" && g2=ok || g2="exit=$out"
 
@@ -11710,18 +11756,18 @@ lk_noticed() {  # Reads the last run_leak. Prints nothing when the notice is the
   cat "$TMP/lkout" "$TMP/lkerr" | grep -q 'loaded' && printf '+says-loaded'
 }
 
-r=$(leak_repo lkg-o-clean); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-o-clean; printf 'nothing to see\n' > "$r/note.md"
 out=$(run_leak "$r" - "" "" --public-only)
 [ "$out" = 0 ] && grep -q '2 file(s) scanned, private patterns not run' "$TMP/lkout" && o0=ok || o0="exit=$out"
 o0="$o0$(lk_noticed)"
 
-r=$(leak_repo lkg-o-hit); printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
+fixture r leak_repo lkg-o-hit; printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
 out=$(run_leak "$r" - "" "" --public-only)
 o1="$(lk_report 1 'LEAK [public] doc.md line(s): 1')$(lk_noticed)"
 
 # With a usable list named and a hit in each of its sections and in a path, the flag still runs
 # the public tier alone. The control is the same tree without the flag.
-r=$(leak_repo lkg-o-private)
+fixture r leak_repo lkg-o-private
 printf '%s\n' 'Zq_Exact' 'zq_FOLD' 'zq_warn' > "$r/note.md"; printf 'nothing to see\n' > "$r/Zq_Exact.md"
 out=$(run_leak "$r"); [ "$out" = 1 ] && o2=ok || o2="control-exit=$out"
 out=$(run_leak "$r" "" "" "" --public-only)
@@ -11729,7 +11775,7 @@ out=$(run_leak "$r" "" "" "" --public-only)
 o3="$o3$(lk_noticed)"
 
 # The flag skips the private patterns and nothing else: an empty work-set is still not a pass.
-r=$(leak_repo lkg-o-empty)
+fixture r leak_repo lkg-o-empty
 ( cd "$r" && git rm -q --cached scripts/check-leakage.sh && mkdir -p .git/info \
   && printf 'scripts/\n' >> .git/info/exclude ) >/dev/null 2>&1
 out=$(run_leak "$r" - "" "" --public-only)
@@ -11751,7 +11797,7 @@ lk_refused() {  # The guard's arguments, run in $lk_r. Prints ok, or what is wro
   case "$all" in *zq_*) printf 'the argument is printed'; return ;; esac
   printf ok
 }
-lk_r=$(leak_repo lkg-a-args); printf 'nothing to see\n' > "$lk_r/note.md"
+fixture lk_r leak_repo lkg-a-args; printf 'nothing to see\n' > "$lk_r/note.md"
 a0=$(lk_refused --zq_other)
 a1=$(lk_refused --public-only zq_more)
 a2=$(lk_refused zq_first --public-only)
@@ -11841,7 +11887,7 @@ lk_undecoded() { lk_no_secret 'does not decode'; }
 LKG_SECRET=$(base64 < "$LKG_PAT" | tr -d '\n')
 
 # This repository's own run: a push to main, or a pull request from one of its branches.
-r=$(leak_repo lkg-k-own); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-k-own; printf 'nothing to see\n' > "$r/note.md"
 out=$(run_step "$r" false "$LKG_SECRET")
 [ "$out" = 0 ] && grep -q '2 file(s) scanned, private patterns loaded' "$TMP/lkout" && k1=ok || k1="exit=$out"
 cat "$TMP/lkout" "$TMP/lkerr" | grep -qiF -e 'zq_' -e "$LKG_SECRET" && k1="$k1+the secret is printed"
@@ -11859,15 +11905,15 @@ out=$(run_step "$r" false "$(cat "$LKG_PAT")"); k10=$(lk_undecoded)
 out=$(run_step "$r" false "${LKG_SECRET%?}"); k11=$(lk_undecoded)
 out=$(run_step "$r" false "$(printf '%s\n' "$LKG_SECRET" | fold -w 40)"); k12=$(lk_undecoded)
 
-r=$(leak_repo lkg-k-own-hit); printf 'a line holding Zq_Exact here\n' > "$r/note.md"
+fixture r leak_repo lkg-k-own-hit; printf 'a line holding Zq_Exact here\n' > "$r/note.md"
 out=$(run_step "$r" false "$LKG_SECRET"); k6=$(lk_report 1 'LEAK [fail] note.md line(s): 1')
 
 # A pull request from a fork: no secret, the public tier alone, and the notice.
-r=$(leak_repo lkg-k-fork); printf 'a line holding Zq_Exact here\n' > "$r/note.md"
+fixture r leak_repo lkg-k-fork; printf 'a line holding Zq_Exact here\n' > "$r/note.md"
 out=$(run_step "$r" true "")
 [ "$out" = 0 ] && grep -q '2 file(s) scanned, private patterns not run' "$TMP/lkout" && k7=ok || k7="exit=$out"
 k7="$k7$(lk_noticed)"
-r=$(leak_repo lkg-k-fork-hit); printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
+fixture r leak_repo lkg-k-fork-hit; printf 'see %s for the rationale\n' "$LKG_ID" > "$r/doc.md"
 out=$(run_step "$r" true "")
 k8="$(lk_report 1 'LEAK [public] doc.md line(s): 1')$(lk_noticed)"
 
@@ -11899,11 +11945,11 @@ for want in '[fail]' '[fail ignore-case]' '[warn ignore-case]'; do
   grep -Fxq -e "$want" "$TMP/lkg-p-doc" || m0="$m0+no $want"
 done
 
-r=$(leak_repo lkg-m-loads); printf 'nothing to see\n' > "$r/note.md"
+fixture r leak_repo lkg-m-loads; printf 'nothing to see\n' > "$r/note.md"
 out=$(run_leak "$r" "$TMP/lkg-p-doc")
 [ "$out" = 0 ] && grep -q '2 file(s) scanned, private patterns loaded' "$TMP/lkout" && m1=ok || m1="exit=$out"
 
-r=$(leak_repo lkg-m-page); cp "$LKG_DOC" "$r/CONTRIBUTING.md"
+fixture r leak_repo lkg-m-page; cp "$LKG_DOC" "$r/CONTRIBUTING.md"
 out=$(run_leak "$r" "$TMP/lkg-p-doc")
 [ "$out" = 1 ] && m2=ok || m2="exit=$out"
 for want in 'LEAK [fail]' 'LEAK [fail ignore-case]' 'WARNING [warn ignore-case]'; do
@@ -11948,22 +11994,22 @@ lk_tiers() {  # $1 = the stand-in's directory, $2 = the fault's words, then the 
   case "$all" in *"$lk_w"*) ;; *) printf 'fault not named'; return ;; esac
   printf ok
 }
-lk_r=$(leak_repo lkg-t-tiers); printf 'nothing to see\n' > "$lk_r/note.md"
+fixture lk_r leak_repo lkg-t-tiers; printf 'nothing to see\n' > "$lk_r/note.md"
 
 # The control: under the real mktemp this tree is clean, with the private patterns and without.
 out=$(run_leak "$lk_r"); [ "$out" = 0 ] && t0=ok || t0="exit=$out"
 out=$(run_leak "$lk_r" "" "" "" --public-only); [ "$out" = 0 ] || t0="$t0+public-only-exit=$out"
 
 # No directory: mktemp fails, or prints a path where there is none.
-lk_s=$(lk_shim fails 'exit 1')
+fixture lk_s lk_shim fails 'exit 1'
 t1=$(lk_tiers "$lk_s" 'mktemp -d made no directory')
 t2=$(lk_tiers "$lk_s" 'mktemp -d made no directory' --public-only)
-lk_s=$(lk_shim no-dir "printf '%s\\n' '$TMP/lkg-tiers-not-made'")
+fixture lk_s lk_shim no-dir "printf '%s\\n' '$TMP/lkg-tiers-not-made'"
 t3=$(lk_tiers "$lk_s" 'mktemp -d made no directory')
 t4=$(lk_tiers "$lk_s" 'mktemp -d made no directory' --public-only)
 
 # A directory the public tier cannot be written into: a directory already has its name.
-lk_s=$(lk_shim no-write "mkdir -p '$TMP/lkg-tiers/public' && printf '%s\\n' '$TMP/lkg-tiers'")
+fixture lk_s lk_shim no-write "mkdir -p '$TMP/lkg-tiers/public' && printf '%s\\n' '$TMP/lkg-tiers'"
 t5=$(lk_tiers "$lk_s" 'the public tier could not be written' --public-only)
 t6=$(lk_tiers "$lk_s" 'the public tier could not be written')
 
@@ -12009,19 +12055,20 @@ b6=$(lk_plant lkg-b-control-other 'zq_hash' "$p")
 #      file's name, which no write goes through, whoever runs the suite.
 lk_unwritable() {  # $1 = name, $2 = the file in the tiers' directory that cannot be written. Prints
                    # the directory of a mktemp that makes such a directory.
-  lk_shim "$1" "mkdir -p '$TMP/lkg-tiers-$1' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-tiers-$1/$2' || exit 1" \
+  fixture lk_u lk_shim "$1" "mkdir -p '$TMP/lkg-tiers-$1' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-tiers-$1/$2' || exit 1" \
     "printf '%s\\n' '$TMP/lkg-tiers-$1'"
+  printf '%s' "$lk_u"
 }
-lk_r=$(leak_repo lkg-t-writes); printf 'a line holding ZQ_Fold here\n' > "$lk_r/note.md"
+fixture lk_r leak_repo lkg-t-writes; printf 'a line holding ZQ_Fold here\n' > "$lk_r/note.md"
 
 # The control: under the real mktemp the hit is found.
 out=$(run_leak "$lk_r"); w0=$(lk_report 1 'LEAK [fail ignore-case] note.md line(s): 1')
 
-lk_s=$(lk_unwritable w-section 'fail ignore-case')
+fixture lk_s lk_unwritable w-section 'fail ignore-case'
 w1=$(lk_tiers "$lk_s" 'could not be written to the temporary directory')
 case "$(cat "$TMP/lkout" "$TMP/lkerr")" in *[Zz][Qq]_*) w1="$w1+a pattern is printed" ;; esac
 # The line numbers beside a section are what an invalid expression is reported by.
-lk_s=$(lk_unwritable w-at 'fail ignore-case.at')
+fixture lk_s lk_unwritable w-at 'fail ignore-case.at'
 w2=$(lk_tiers "$lk_s" 'could not be written to the temporary directory')
 case "$(cat "$TMP/lkout" "$TMP/lkerr")" in *[Zz][Qq]_*) w2="$w2+a pattern is printed" ;; esac
 
@@ -12043,7 +12090,7 @@ lk_text() {  # $1 = repo, $2 = the input as printf takes it, then run_leak's $2 
   lk_r=$1; printf "$2" > "$TMP/lkg-in"; shift 2
   LK_IN="$TMP/lkg-in" run_leak "$lk_r" "$@"
 }
-lk_r=$(leak_repo lkg-x-text)
+fixture lk_r leak_repo lkg-x-text
 
 out=$(lk_text "$lk_r" 'a clean line\nanother\nand a third\n' "" "" "" --text)
 [ "$out" = 0 ] && [ ! -s "$TMP/lkerr" ] \
@@ -12075,7 +12122,7 @@ out=$(lk_text "$lk_r" '' "" "" "" --text)
 
 # The tree is not read: a hit in a file beside the guard is not this mode's, and the control
 # without the flag finds it.
-r=$(leak_repo lkg-x-tree); printf 'a line holding Zq_Exact here\n' > "$r/note.md"
+fixture r leak_repo lkg-x-tree; printf 'a line holding Zq_Exact here\n' > "$r/note.md"
 out=$(lk_text "$r" 'a clean line\n' "" "" "" --text); [ "$out" = 0 ] && x5=ok || x5="exit=$out"
 out=$(run_leak "$r"); [ "$out" = 1 ] || x5="$x5+control-exit=$out"
 
@@ -12139,7 +12186,7 @@ a2=$(lk_refused --public-only --text --public-only)
 # 435. #360 AC12 — the guard's temporary directory holds the patterns and whatever it was given
 #      to scan, so it is gone on every exit: a clean run, a hit, and a fault after it was made.
 #      The mktemp is a stand-in that makes a directory this case can look for.
-lk_s=$(lk_shim tmp-kept "mkdir -p '$TMP/lkg-tmp-kept' && printf '%s\\n' '$TMP/lkg-tmp-kept'")
+fixture lk_s lk_shim tmp-kept "mkdir -p '$TMP/lkg-tmp-kept' && printf '%s\\n' '$TMP/lkg-tmp-kept'"
 lk_gone() {  # the input as printf takes it, then run_leak's $2 on. Prints the status, and
              # `+kept` when the directory outlived the run.
   printf "$1" > "$TMP/lkg-in"; shift
@@ -12147,7 +12194,7 @@ lk_gone() {  # the input as printf takes it, then run_leak's $2 on. Prints the s
   printf '%s' "$out"
   [ ! -e "$TMP/lkg-tmp-kept" ] || printf '+kept'
 }
-lk_r=$(leak_repo lkg-x-tmp); printf 'nothing to see\n' > "$lk_r/note.md"
+fixture lk_r leak_repo lkg-x-tmp; printf 'nothing to see\n' > "$lk_r/note.md"
 z0=$(lk_gone 'clean\n' "" "" "" --text)
 z1=$(lk_gone 'Zq_Exact\n' "" "" "" --text)
 z2=$(lk_gone 'clean\n' "$TMP/lkg-p-absent" "" "" --text)
@@ -12160,7 +12207,7 @@ z3=$(lk_gone '' "" "" "")
 # 436. #360 AC1 to AC3 — `--refs` scans a list of ref names on standard input, one to a line, and
 #      reports a name that matches by its position in the list. The name is the text, so it is
 #      never printed.
-lk_r=$(leak_repo lkg-x-refs)
+fixture lk_r leak_repo lkg-x-refs
 out=$(lk_text "$lk_r" 'refs/heads/main\nrefs/heads/a-branch\nrefs/tags/v1\n' "" "" "" --refs)
 [ "$out" = 0 ] && [ ! -s "$TMP/lkerr" ] \
   && grep -Fxq -e 'check-leakage: clean — 3 ref name(s) scanned, private patterns loaded' "$TMP/lkout" \
@@ -12193,7 +12240,7 @@ q4="$(lk_refused --refs --text) $(lk_refused --text --refs) $(lk_refused --refs 
 #      scanned, and a staged file that cannot be read is a fault.
 lk_stage() { ( cd "$1" && shift && git add -- "$@" ) >/dev/null 2>&1; }
 
-r=$(leak_repo lkg-g-clean); printf 'nothing to see\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture r leak_repo lkg-g-clean; printf 'nothing to see\n' > "$r/note.md"; lk_stage "$r" note.md
 out=$(run_leak "$r" "" "" "" --staged)
 [ "$out" = 0 ] && [ ! -s "$TMP/lkerr" ] \
   && grep -Fxq -e 'check-leakage: clean — 1 staged path(s) scanned, private patterns loaded' "$TMP/lkout" \
@@ -12201,18 +12248,18 @@ out=$(run_leak "$r" "" "" "" --staged)
 
 # Staged with a hit, then cleaned in the working tree only: the index is what is committed. The
 # control is the working-tree scan, which reads the cleaned file and passes.
-r=$(leak_repo lkg-g-index); printf 'clean\nZq_Exact\nclean\na \351 Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture r leak_repo lkg-g-index; printf 'clean\nZq_Exact\nclean\na \351 Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
 printf 'nothing to see\n' > "$r/note.md"
 out=$(run_leak "$r" "" "" "" --staged); g1=$(lk_report 1 'LEAK [fail] note.md line(s): 2 4')
 out=$(run_leak "$r"); [ "$out" = 0 ] || g1="$g1+control-exit=$out"
 
 # The mirror: a hit in the working tree that is not staged is not this commit's.
-r=$(leak_repo lkg-g-unstaged); printf 'nothing to see\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture r leak_repo lkg-g-unstaged; printf 'nothing to see\n' > "$r/note.md"; lk_stage "$r" note.md
 printf 'Zq_Exact\n' > "$r/note.md"
 out=$(run_leak "$r" "" "" "" --staged); [ "$out" = 0 ] && g2=ok || g2="exit=$out"
 
 # A staged path that matches is named by its position, and a hit inside it is located by that.
-r=$(leak_repo lkg-g-name); printf 'clean\nzq_warn\n' > "$r/a-Zq_Exact.md"; printf 'nothing to see\n' > "$r/b.md"
+fixture r leak_repo lkg-g-name; printf 'clean\nzq_warn\n' > "$r/a-Zq_Exact.md"; printf 'nothing to see\n' > "$r/b.md"
 lk_stage "$r" a-Zq_Exact.md b.md
 out=$(run_leak "$r" "" "" "" --staged)
 g3=$(lk_report 1 'LEAK [fail] staged path number(s) in the listing: 1' \
@@ -12220,12 +12267,12 @@ g3=$(lk_report 1 'LEAK [fail] staged path number(s) in the listing: 1' \
 grep -q 'git diff --cached --name-only --no-renames --diff-filter=d' "$TMP/lkerr" || g3="$g3+no-listing-command"
 
 # A path that begins `0:` is read as itself, and not as stage 0 of the path after the colon.
-r=$(leak_repo lkg-g-colon); printf 'nothing to see\n' > "$r/note.md"; printf 'Zq_Exact\n' > "$r/0:note.md"
+fixture r leak_repo lkg-g-colon; printf 'nothing to see\n' > "$r/note.md"; printf 'Zq_Exact\n' > "$r/0:note.md"
 lk_stage "$r" note.md 0:note.md
 out=$(run_leak "$r" "" "" "" --staged); g4=$(lk_report 1 'LEAK [fail] 0:note.md line(s): 1')
 
 # A symlink's staged content is its target, which is text a commit publishes.
-r=$(leak_repo lkg-g-link)
+fixture r leak_repo lkg-g-link
 if ln -s 'a/Zq_Exact/target' "$r/link" 2>/dev/null; then
   lk_stage "$r" link
   out=$(run_leak "$r" "" "" "" --staged); g5=$(lk_report 1 'LEAK [fail] link line(s): 1')
@@ -12234,13 +12281,13 @@ else
 fi
 
 # A staged deletion publishes nothing, so a file whose name or content matches can be removed.
-r=$(leak_repo lkg-g-delete); printf 'Zq_Exact\n' > "$r/a-Zq_Exact.md"
+fixture r leak_repo lkg-g-delete; printf 'Zq_Exact\n' > "$r/a-Zq_Exact.md"
 ( cd "$r" && git add -A && git commit -q --no-verify -m two && git rm -q a-Zq_Exact.md ) >/dev/null 2>&1
 out=$(run_leak "$r" "" "" "" --staged)
 [ "$out" = 0 ] && grep -q 'clean — nothing is staged' "$TMP/lkout" && g6=ok || g6="exit=$out"
 
 # A staged file whose object cannot be read is a fault, named by its path.
-r=$(leak_repo lkg-g-object); printf 'a staged line\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture r leak_repo lkg-g-object; printf 'a staged line\n' > "$r/note.md"; lk_stage "$r" note.md
 lk_o=$(cd "$r" && git rev-parse :0:note.md)
 rm -f "$r/.git/objects/$(printf '%s' "$lk_o" | cut -c1-2)/$(printf '%s' "$lk_o" | cut -c3-)"
 out=$(run_leak "$r" "" "" "" --staged)
@@ -12249,14 +12296,14 @@ case "$(cat "$TMP/lkout")" in *clean*) g7="$g7+says-clean" ;; esac
 
 # The guard reads the repository it is run in, not the one it sits in: another checkout's copy,
 # run here, finds this index's hit.
-r=$(leak_repo lkg-g-caller); printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
-lk_o=$(leak_repo lkg-g-elsewhere)
+fixture r leak_repo lkg-g-caller; printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture lk_o leak_repo lkg-g-elsewhere
 out=$(LK_GUARD="$lk_o/scripts/check-leakage.sh" run_leak "$r" "" "" "" --staged)
 g8=$(lk_report 1 'LEAK [fail] note.md line(s): 1')
 
 # The index is the one git names, as a hook is given it: a hit staged only in another index
 # file is found when GIT_INDEX_FILE and GIT_DIR name it, and not without them.
-r=$(leak_repo lkg-g-env); printf 'Zq_Exact\n' > "$r/note.md"
+fixture r leak_repo lkg-g-env; printf 'Zq_Exact\n' > "$r/note.md"
 ( cd "$r" && GIT_INDEX_FILE="$r/.git/other-index" git add note.md ) >/dev/null 2>&1
 out=$(GIT_INDEX_FILE="$r/.git/other-index"; GIT_DIR="$r/.git"; export GIT_INDEX_FILE GIT_DIR; run_leak "$r" "" "" "" --staged)
 g9=$(lk_report 1 'LEAK [fail] note.md line(s): 1')
@@ -12267,17 +12314,17 @@ out=$(run_leak "$TMP/lkg-x-nogit" "" "" "" --staged)
 [ "$out" = 1 ] && grep -q 'this is not a git repository' "$TMP/lkerr" && g10=ok || g10="exit=$out"
 
 # A path git quotes cannot be read by name, so it is a fault, as the working tree's is.
-r=$(leak_repo lkg-g-quoted); printf 'nothing to see\n' > "$r/a\"q.md"; lk_stage "$r" 'a"q.md'
+fixture r leak_repo lkg-g-quoted; printf 'nothing to see\n' > "$r/a\"q.md"; lk_stage "$r" 'a"q.md'
 out=$(run_leak "$r" "" "" "" --staged)
 [ "$out" = 1 ] && grep -q 'git quotes staged path number(s) 1' "$TMP/lkerr" && g11=ok || g11="exit=$out"
 
 # What holds no content of its own is not a fault: a submodule's entry, and a path added with
 # intent to add, which the commit leaves out.
-r=$(leak_repo lkg-g-nocontent); printf 'later\n' > "$r/later.md"
+fixture r leak_repo lkg-g-nocontent; printf 'later\n' > "$r/later.md"
 ( cd "$r" && git update-index --add --cacheinfo "160000,$(git rev-parse HEAD),sub" && git add -N later.md ) >/dev/null 2>&1
 out=$(run_leak "$r" "" "" "" --staged); [ "$out" = 0 ] && g12=ok || g12="exit=$out"
 
-r=$(leak_repo lkg-g-public); printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture r leak_repo lkg-g-public; printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
 out=$(run_leak "$r" - "" "" --public-only --staged)
 [ "$out" = 0 ] && grep -q '1 staged path(s) scanned, private patterns not run' "$TMP/lkout" && g13=ok || g13="exit=$out"
 g13="$g13$(lk_noticed)"
@@ -12297,7 +12344,7 @@ g14="$(lk_refused --staged --text) $(lk_refused --staged zq_more)"
 lk_ci() { ( cd "$1" && git add -A && git commit -q --no-verify -m "$2" ) >/dev/null 2>&1; }
 lk_id() { ( cd "$1" && git rev-parse "${2:-HEAD}" ) | cut -c1-7; }
 
-r=$(leak_repo lkg-h-clean)
+fixture r leak_repo lkg-h-clean
 printf 'one\n' > "$r/a.md"; lk_ci "$r" 'a clean message'
 printf 'two\n' > "$r/b.md"; lk_ci "$r" 'another'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~2)
@@ -12310,14 +12357,14 @@ out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD)
 [ "$out" = 0 ] && grep -Fxq -e 'check-leakage: clean — the revisions name no commit, private patterns loaded' "$TMP/lkout" \
   && h1=ok || h1="exit=$out"
 
-r=$(leak_repo lkg-h-message); printf 'one\n' > "$r/a.md"
+fixture r leak_repo lkg-h-message; printf 'one\n' > "$r/a.md"
 lk_ci "$r" "$(printf 'a subject\n\na body holding Zq_Exact here\nand zq_WARN')"
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 lk_s=$(lk_id "$r")
 h2=$(lk_report 1 "LEAK [fail] commit $lk_s, message line(s): 3" "WARNING [warn ignore-case] commit $lk_s, message line(s): 4")
 
 # A path the commit adds, with nothing in the file: an empty file has no patch to find it in.
-r=$(leak_repo lkg-h-path); : > "$r/a-Zq_Exact-empty.md"; printf 'clean\nzq_warn\n' > "$r/b-zq_FOLD.md"
+fixture r leak_repo lkg-h-path; : > "$r/a-Zq_Exact-empty.md"; printf 'clean\nzq_warn\n' > "$r/b-zq_FOLD.md"
 lk_ci "$r" 'two paths'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 lk_s=$(lk_id "$r")
@@ -12326,17 +12373,17 @@ h3=$(lk_report 1 "LEAK [fail] commit $lk_s, path number(s) in its listing: 1" \
   "WARNING [warn ignore-case] commit $lk_s, path number 2 in its listing, line(s): 2")
 grep -q 'git log --no-walk --format= --name-only' "$TMP/lkerr" || h3="$h3+no-listing-command"
 # Alone, so that no line of a patch stands in for the path.
-r=$(leak_repo lkg-h-path-empty); : > "$r/a-Zq_Exact-empty.md"; lk_ci "$r" 'an empty file'
+fixture r leak_repo lkg-h-path-empty; : > "$r/a-Zq_Exact-empty.md"; lk_ci "$r" 'an empty file'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 h3="$h3 $(lk_report 1 "LEAK [fail] commit $(lk_id "$r"), path number(s) in its listing: 1")"
 
 # A path that is not ASCII is read as its own bytes, not as git's quoted form of them.
-r=$(leak_repo lkg-h-utf8); printf 'nothing to see\n' > "$r/$odd-Zq_Exact.md"; lk_ci "$r" 'a path'
+fixture r leak_repo lkg-h-utf8; printf 'nothing to see\n' > "$r/$odd-Zq_Exact.md"; lk_ci "$r" 'a path'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 h4=$(lk_report 1 "LEAK [fail] commit $(lk_id "$r"), path number(s) in its listing: 1")
 
 # A line one commit adds and the next removes: the tip is clean and the history is not.
-r=$(leak_repo lkg-h-removed); printf 'clean\na line holding Zq_Exact here\n' > "$r/note.md"; lk_ci "$r" 'adds it'
+fixture r leak_repo lkg-h-removed; printf 'clean\na line holding Zq_Exact here\n' > "$r/note.md"; lk_ci "$r" 'adds it'
 lk_s=$(lk_id "$r")
 printf 'clean\n' > "$r/note.md"; lk_ci "$r" 'removes it'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~2)
@@ -12346,7 +12393,7 @@ out=$(run_leak "$r"); [ "$out" = 0 ] || h5="$h5+tip-control-exit=$out"
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1); [ "$out" = 0 ] || h5="$h5+removal-exit=$out"
 
 # A line only a merge adds, in a file both sides left clean.
-r=$(leak_repo lkg-h-merge); printf 'base\n' > "$r/f.md"; lk_ci "$r" base
+fixture r leak_repo lkg-h-merge; printf 'base\n' > "$r/f.md"; lk_ci "$r" base
 ( cd "$r" && git checkout -qb side && printf 'side\n' > s.md && git add -A && git commit -q --no-verify -m side \
   && git checkout -q main && printf 'main\n' > m.md && git add -A && git commit -q --no-verify -m main \
   && git merge -q --no-commit side && printf 'base\nZq_Exact\n' > f.md && git add -A && git commit -q --no-verify -m merged ) >/dev/null 2>&1
@@ -12359,7 +12406,7 @@ h6=$(lk_report 1 "LEAK [fail] commit $lk_m, f.md line(s): 2")
 h7=""
 ( cd "$r" && git config log.diffMerges off ) >/dev/null 2>&1
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD^1 HEAD^2); h7="$h7$(lk_report 1 "LEAK [fail] commit $lk_m, f.md line(s): 2")"
-r=$(leak_repo lkg-h-config); mkdir -p "$r/sub"; printf 'clean\nZq_Exact\n' > "$r/note.md"; lk_ci "$r" 'adds it'
+fixture r leak_repo lkg-h-config; mkdir -p "$r/sub"; printf 'clean\nZq_Exact\n' > "$r/note.md"; lk_ci "$r" 'adds it'
 lk_s=$(lk_id "$r")
 ( cd "$r" && git config color.ui always ) >/dev/null 2>&1
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1); h7="$h7 $(lk_report 1 "LEAK [fail] commit $lk_s, note.md line(s): 2")"
@@ -12376,7 +12423,7 @@ out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1); h7="$h7 $(lk_report 1
 out=$(run_leak "$r" "" "" "" --commits main --not main~1); h7="$h7 $(lk_report 1 "LEAK [fail] commit $lk_s, note.md line(s): 2")"
 
 # Author and committer are not scanned.
-r=$(leak_repo lkg-h-identity); printf 'one\n' > "$r/a.md"
+fixture r leak_repo lkg-h-identity; printf 'one\n' > "$r/a.md"
 ( cd "$r" && git add -A && GIT_AUTHOR_NAME='Zq_Exact Author' GIT_COMMITTER_EMAIL='zq_fold@example.invalid' git commit -q --no-verify -m 'a clean message' ) >/dev/null 2>&1
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1); [ "$out" = 0 ] && h8=ok || h8="exit=$out"
 
@@ -12402,13 +12449,13 @@ lk_git() {  # $1 = name, $2 = the subcommand that fails. Prints the directory to
     "exec '$(command -v git)' \"\$@\"" > "$lk_d/git"; chmod +x "$lk_d/git"
   printf '%s' "$lk_d"
 }
-r=$(leak_repo lkg-h-partial); printf 'clean\nZq_Exact\n' > "$r/note.md"; lk_ci "$r" 'adds it'
-lk_s=$(lk_git log log)
+fixture r leak_repo lkg-h-partial; printf 'clean\nZq_Exact\n' > "$r/note.md"; lk_ci "$r" 'adds it'
+fixture lk_s lk_git log log
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 [ "$out" = 1 ] && grep -q 'git could not read the commits' "$TMP/lkerr" && h12=ok || h12="exit=$out"
 case "$(cat "$TMP/lkout")" in *clean*) h12="$h12+says-clean" ;; esac
 # A hit the second read cannot place is still a failure, reported against the set.
-lk_s=$(lk_git cat-file cat-file)
+fixture lk_s lk_git cat-file cat-file
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 h13=$(lk_report 1 'LEAK [fail] in the commits scanned, at a place the second read did not find')
 lk_o=$(cd "$r" && git rev-parse HEAD:note.md)
@@ -12417,7 +12464,7 @@ out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 [ "$out" = 1 ] && grep -q 'git could not read the commits' "$TMP/lkerr" && h14=ok || h14="exit=$out"
 
 # A bare repository has no working tree and is scanned all the same, by a guard that sits elsewhere.
-r=$(leak_repo lkg-h-bare-src); printf 'one\n' > "$r/a.md"; lk_ci "$r" 'a message holding Zq_Exact'
+fixture r leak_repo lkg-h-bare-src; printf 'one\n' > "$r/a.md"; lk_ci "$r" 'a message holding Zq_Exact'
 lk_s=$(lk_id "$r")
 git clone -q --bare "$r" "$TMP/lkg-h-bare" >/dev/null 2>&1
 out=$(LK_GUARD="$r/scripts/check-leakage.sh" run_leak "$TMP/lkg-h-bare" "" "" "" --commits --all)
@@ -12467,7 +12514,7 @@ lk_install() {  # $1 = repo. Prints the installer's exit status.
 }
 LKG_HOOKS='commit-msg pre-commit pre-push'
 
-r=$(hook_repo lkg-i-install)
+fixture r hook_repo lkg-i-install
 out=$(lk_install "$r"); i0=ok
 [ "$out" = 0 ] || i0="exit=$out"
 grep -q '^install-git-hooks: .* installed in .*hooks (shim version [0-9]*), with a snapshot in ' "$TMP/lkout" || i0="$i0+not-said"
@@ -12484,7 +12531,7 @@ cmp -s "$r/.git/hooks/gate-sdd/scripts/git-hooks/commit-msg.sh" "$r/scripts/git-
 [ ! -e "$r/.git/hooks/gate-sdd.new" ] || i1="$i1+left-a-working-copy"
 
 # A hook file it did not write is left as it is, and nothing is installed beside it.
-r=$(hook_repo lkg-i-foreign); mkdir -p "$r/.git/hooks"
+fixture r hook_repo lkg-i-foreign; mkdir -p "$r/.git/hooks"
 printf '#!/bin/sh\necho mine\n' > "$r/.git/hooks/pre-commit"
 out=$(lk_install "$r")
 [ "$out" = 1 ] && grep -q 'is a hook this installer did not write' "$TMP/lkerr" && i2=ok || i2="exit=$out"
@@ -12492,13 +12539,13 @@ grep -q 'echo mine' "$r/.git/hooks/pre-commit" || i2="$i2+replaced"
 [ ! -e "$r/.git/hooks/commit-msg" ] && [ ! -e "$r/.git/hooks/gate-sdd" ] || i2="$i2+partly-installed"
 
 # A newer shim than this checkout's is not put back.
-r=$(hook_repo lkg-i-newer); out=$(lk_install "$r")
+fixture r hook_repo lkg-i-newer; out=$(lk_install "$r")
 sed 's/^# gate-sdd-shim [0-9]*$/# gate-sdd-shim 999/' "$ROOT/scripts/git-hooks/shim.sh" > "$r/.git/hooks/pre-commit"
 out=$(lk_install "$r")
 [ "$out" = 1 ] && grep -q 'is shim version 999' "$TMP/lkerr" && i3=ok || i3="exit=$out"
 grep -q '^# gate-sdd-shim 999$' "$r/.git/hooks/pre-commit" || i3="$i3+replaced"
 
-r=$(hook_repo lkg-i-hookspath); ( cd "$r" && git config core.hooksPath elsewhere ) >/dev/null 2>&1
+fixture r hook_repo lkg-i-hookspath; ( cd "$r" && git config core.hooksPath elsewhere ) >/dev/null 2>&1
 out=$(lk_install "$r")
 [ "$out" = 1 ] && grep -q 'core.hooksPath is set' "$TMP/lkerr" && [ ! -e "$r/.git/hooks/commit-msg" ] && i4=ok || i4="exit=$out"
 
@@ -12520,7 +12567,7 @@ lk_refusal_is() {  # $1 = the line the guard's report must hold. Reads the last 
   [ "$(lk_head "$lk_c")" = "$lk_before" ] || { printf 'HEAD moved'; return; }
   printf ok
 }
-lk_c=$(hook_repo lkg-c-commit); out=$(lk_install "$lk_c")
+fixture lk_c hook_repo lkg-c-commit; out=$(lk_install "$lk_c")
 
 # The control: a clean commit goes through, and says nothing of the guard.
 printf 'one\n' > "$lk_c/a.md"; out=$(lk_git_in "$lk_c" add a.md)
@@ -12583,7 +12630,7 @@ lk_before=$(lk_head "$lk_c"); out=$(LK_PAT="$TMP/lkg-p-absent" lk_git_in "$lk_c"
 #      of a linked worktree, and in a worktree whose branch holds no hook script while the main
 #      checkout holds none either, where the snapshot serves. With neither a script nor a
 #      snapshot the shim refuses, and names the installer.
-lk_c=$(hook_repo lkg-w-main); out=$(lk_install "$lk_c")
+fixture lk_c hook_repo lkg-w-main; out=$(lk_install "$lk_c")
 out=$(lk_git_in "$lk_c" worktree add -q "$TMP/lkg-w-linked" -b linked); mkdir -p "$TMP/lkg-w-linked/sub"
 printf 'Zq_Exact\n' > "$TMP/lkg-w-linked/sub/a.md"; out=$(lk_git_in "$TMP/lkg-w-linked/sub" add a.md)
 out=$(lk_git_in "$TMP/lkg-w-linked/sub" commit -qm 'from a subdirectory')
@@ -12616,8 +12663,8 @@ lk_before=$(lk_head "$TMP/lkg-w-old"); out=$(lk_git_in "$TMP/lkg-w-old" commit -
 
 # 442. #360 — the working-tree scan reads the checkout the guard sits in, whatever repository
 #      the variables git sets for a hook name.
-r=$(leak_repo lkg-e-own); printf 'a line holding Zq_Exact here\n' > "$r/own-only.md"
-lk_o=$(leak_repo lkg-e-other); printf 'nothing to see\n' > "$lk_o/note.md"; ( cd "$lk_o" && git add -A ) >/dev/null 2>&1
+fixture r leak_repo lkg-e-own; printf 'a line holding Zq_Exact here\n' > "$r/own-only.md"
+fixture lk_o leak_repo lkg-e-other; printf 'nothing to see\n' > "$lk_o/note.md"; ( cd "$lk_o" && git add -A ) >/dev/null 2>&1
 out=$(GIT_DIR="$lk_o/.git"; GIT_INDEX_FILE="$lk_o/.git/index"; GIT_WORK_TREE="$lk_o"; export GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; run_leak "$r")
 e0=$(lk_report 1 'LEAK [fail] own-only.md line(s): 1')
 [ "$e0" = ok ] \
@@ -12638,7 +12685,7 @@ lk_pushed() {  # $1 = the line the report must hold, $2 = the destination, $3 = 
   [ "$(lk_remote_main "$2" "$3")" = "${4-}" ] || { printf 'the destination changed'; return; }
   printf ok
 }
-lk_p=$(hook_repo lkg-p-push); out=$(lk_install "$lk_p")
+fixture lk_p hook_repo lkg-p-push; out=$(lk_install "$lk_p")
 lk_d="$TMP/lkg-p-remote.git"; git init -q --bare -b main "$lk_d" >/dev/null 2>&1
 out=$(lk_git_in "$lk_p" remote add origin "$lk_d")
 
@@ -12752,7 +12799,7 @@ lk_hooks() {  # $1 = repo, $2 = the fault's words; `-` when the run must pass. P
   case "$all" in *'sh scripts/install-git-hooks.sh'*) ;; *) printf 'installer not named'; return ;; esac
   printf ok
 }
-lk_c=$(hook_repo lkg-y-hooks)
+fixture lk_c hook_repo lkg-y-hooks
 y0=$(lk_hooks "$lk_c" 'commit-msg is not installed')
 out=$(lk_install "$lk_c"); y1=$(lk_hooks "$lk_c" -)
 
@@ -12775,13 +12822,13 @@ y9=$(lk_hooks "$lk_c" -)
 
 # Two worktrees of one clone on different versions: the one behind passes, and the one ahead
 # is told to install.
-out=$(lk_install "$(hook_repo lkg-y-two)"); lk_c="$TMP/lkg-y-two"
+fixture lk_c hook_repo lkg-y-two; out=$(lk_install "$lk_c")
 out=$(lk_git_in "$lk_c" worktree add -q "$TMP/lkg-y-ahead" -b ahead)
 sed 's/^# gate-sdd-shim [0-9]*$/# gate-sdd-shim 999/' "$ROOT/scripts/git-hooks/shim.sh" > "$TMP/lkg-y-ahead/scripts/git-hooks/shim.sh"
 y10="$(lk_hooks "$lk_c" -) $(lk_hooks "$TMP/lkg-y-ahead" 'older than this checkout')"
 
 # A checkout with no hook scripts has nothing to compare the installed ones with.
-r=$(leak_repo lkg-y-none); rm -rf "$r/scripts/git-hooks"
+fixture r leak_repo lkg-y-none; rm -rf "$r/scripts/git-hooks"
 y11=$(lk_hooks "$r" 'this checkout holds no scripts/git-hooks/shim.sh')
 
 [ "$y0 $y1 $y2 $y3 $y4 $y5 $y6 $y7 $y8 $y9 $y11" = "ok ok ok ok ok ok ok ok ok ok ok" ] && [ "$y10" = "ok ok" ] \
@@ -12793,7 +12840,7 @@ y11=$(lk_hooks "$r" 'this checkout holds no scripts/git-hooks/shim.sh')
 #      commit from. The CI step's one working-tree run carries it. The `- Validators:` line and
 #      the hook scripts do not, nor the gh guard's (#361): a turn end or a hook that took the exemption
 #      would hide an absent hook.
-lk_c=$(hook_repo lkg-y-exempt)
+fixture lk_c hook_repo lkg-y-exempt
 out=$(run_leak "$lk_c" "" "" "" --no-hook-check)
 [ "$out" = 0 ] && grep -q 'file(s) scanned, private patterns loaded' "$TMP/lkout" && v0=ok || v0="exit=$out"
 out=$(run_leak "$lk_c" - "" "" --public-only --no-hook-check); [ "$out" = 0 ] || v0="$v0+public-only-exit=$out"
@@ -12828,7 +12875,7 @@ lk_pr() {  # $1 = repo, $2 = FROM_FORK, $3 = the secret, $4 = base, then lk_payl
   LK_EVENT=pull_request LK_HEAD=$(lk_head "$lk_r") LK_BASE=$(cd "$lk_r" && git rev-parse "$lk_b") \
     LK_PAYLOAD=$(lk_payload "$@") run_step "$lk_r" "$lk_ff" "$lk_sec"
 }
-r=$(leak_repo lkg-v-pr); lk_base=$(lk_head "$r")
+fixture r leak_repo lkg-v-pr; lk_base=$(lk_head "$r")
 printf 'clean\nZq_Exact\n' > "$r/a.md"; lk_ci "$r" 'adds a line'; lk_s=$(lk_id "$r")
 printf 'clean\n' > "$r/a.md"; lk_ci "$r" 'removes it'
 printf 'two\n' > "$r/b.md"; lk_ci "$r" 'a clean commit'
@@ -12893,32 +12940,32 @@ grep -Fxq -e '  cancel-in-progress: true' "$ROOT/.github/workflows/ci.yml" || u1
 LKG_PAT2="$TMP/lkg-patterns-anchored"; printf '%s\n' '[fail]' '^Zq_Start' 'Zq_End$' > "$LKG_PAT2"
 
 # --staged, when git cannot list what is staged: an empty listing is not "nothing is staged".
-r=$(leak_repo lkg-z-staged); printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
-lk_s=$(lk_git diff diff)
+fixture r leak_repo lkg-z-staged; printf 'Zq_Exact\n' > "$r/note.md"; lk_stage "$r" note.md
+fixture lk_s lk_git diff diff
 out=$(PATH="$lk_s:$PATH"; export PATH; run_leak "$r" "" "" "" --staged)
 [ "$out" = 1 ] && grep -q 'git could not list what is staged' "$TMP/lkerr" && z0=ok || z0="exit=$out"
 case "$(cat "$TMP/lkout")" in *clean*) z0="$z0+says-clean" ;; esac
 
 # --commits, over a commit that adds a path git quotes.
-r=$(leak_repo lkg-z-quoted); printf 'nothing to see\n' > "$r/a\"q.md"; lk_ci "$r" 'a quoted path'
+fixture r leak_repo lkg-z-quoted; printf 'nothing to see\n' > "$r/a\"q.md"; lk_ci "$r" 'a quoted path'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1)
 [ "$out" = 1 ] && grep -q 'git quotes a path of these commits' "$TMP/lkerr" && z1=ok || z1="exit=$out"
 
 # --commits takes revisions and no path: a word after them is a revision git cannot resolve,
 # not a limit on which commits are read.
-r=$(leak_repo lkg-z-path); printf 'Zq_Exact\n' > "$r/a.md"; lk_ci "$r" 'adds it'
+fixture r leak_repo lkg-z-path; printf 'Zq_Exact\n' > "$r/a.md"; lk_ci "$r" 'adds it'
 out=$(run_leak "$r" "" "" "" --commits HEAD --not HEAD~1 scripts)
 [ "$out" = 1 ] && grep -q 'git could not resolve the revisions' "$TMP/lkerr" && z2=ok || z2="exit=$out"
 case "$(cat "$TMP/lkout")" in *clean*) z2="$z2+says-clean" ;; esac
 
 # core.hooksPath set to nothing still sends git elsewhere: it reads as a value, not as unset.
-lk_c=$(hook_repo lkg-z-hookspath); out=$(lk_install "$lk_c")
+fixture lk_c hook_repo lkg-z-hookspath; out=$(lk_install "$lk_c")
 ( cd "$lk_c" && git config core.hooksPath "" ) >/dev/null 2>&1
 z3=$(lk_hooks "$lk_c" 'core.hooksPath is set')
 out=$(lk_install "$lk_c"); [ "$out" = 1 ] && grep -q 'core.hooksPath is set' "$TMP/lkerr" || z3="$z3+installer-exit=$out"
 
 # A checkout whose scripts/git-hooks holds the shim and no hook script has compared nothing.
-lk_c=$(hook_repo lkg-z-shim-only); out=$(lk_install "$lk_c")
+fixture lk_c hook_repo lkg-z-shim-only; out=$(lk_install "$lk_c")
 for lk_n in $LKG_HOOKS; do rm -f "$lk_c/scripts/git-hooks/$lk_n.sh"; done
 z4=$(lk_hooks "$lk_c" 'this checkout holds no hook script under scripts/git-hooks')
 
@@ -12926,20 +12973,20 @@ z4=$(lk_hooks "$lk_c" 'this checkout holds no hook script under scripts/git-hook
 # under --no-hook-check. A run that checked them does not.
 out=$(run_leak "$TMP/lkg-x-nogit"); z5=ok
 [ "$out" = 0 ] && grep -q 'private patterns loaded, hooks not checked$' "$TMP/lkout" || z5="no-repository-exit=$out"
-lk_c=$(hook_repo lkg-z-said); out=$(run_leak "$lk_c" "" "" "" --no-hook-check)
+fixture lk_c hook_repo lkg-z-said; out=$(run_leak "$lk_c" "" "" "" --no-hook-check)
 [ "$out" = 0 ] && grep -q 'private patterns loaded, hooks not checked$' "$TMP/lkout" || z5="$z5+exempt-exit=$out"
 out=$(lk_install "$lk_c"); out=$(run_leak "$lk_c")
 [ "$out" = 0 ] && ! grep -q 'hooks not checked' "$TMP/lkout" || z5="$z5+checked-exit=$out"
 
 # GIT_COMMON_DIR does not point the check at another clone's hooks.
-lk_o=$(hook_repo lkg-z-elsewhere); out=$(lk_install "$lk_o")
-lk_c=$(hook_repo lkg-z-own)
+fixture lk_o hook_repo lkg-z-elsewhere; out=$(lk_install "$lk_o")
+fixture lk_c hook_repo lkg-z-own
 out=$(GIT_COMMON_DIR="$lk_o/.git"; export GIT_COMMON_DIR; run_leak "$lk_c")
 [ "$out" = 1 ] && grep -q 'commit-msg is not installed' "$TMP/lkerr" && z6=ok || z6="exit=$out"
 
 # pre-push: a tagged blob with no final newline does not join the text that follows it, and a
 # tag object's own name is scanned when it is pushed under another.
-lk_p=$(hook_repo lkg-z-push); out=$(lk_install "$lk_p")
+fixture lk_p hook_repo lkg-z-push; out=$(lk_install "$lk_p")
 lk_d="$TMP/lkg-z-remote.git"; git init -q --bare -b main "$lk_d" >/dev/null 2>&1
 out=$(lk_git_in "$lk_p" remote add origin "$lk_d")
 # Two tagged blobs, so that the second one's first line is what follows the first one's last.
@@ -12956,17 +13003,17 @@ out=$(lk_git_in "$lk_p" push -q origin refs/tags/a-Zq_Exact-name:refs/tags/other
 # pre-push, when it has nowhere to write what it read: no directory, and a directory whose
 # files cannot be written. Neither is a push with nothing in it.
 lk_line="refs/heads/main $(lk_head "$lk_p") refs/heads/main 0000000000000000000000000000000000000000"
-lk_s=$(lk_shim push-no-tmp 'exit 1')
+fixture lk_s lk_shim push-no-tmp 'exit 1'
 out=$(printf '%s\n' "$lk_line" | ( PATH="$lk_s:$PATH"; export PATH; lk_pre_push "$lk_d" ))
 [ "$out" = 1 ] && grep -q 'mktemp -d made no directory to work in' "$TMP/lkerr" && z10=ok || z10="exit=$out"
-lk_s=$(lk_shim push-no-write "mkdir -p '$TMP/lkg-z-work' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-z-work/names' || exit 1" \
-  "printf '%s\\n' '$TMP/lkg-z-work'")
+fixture lk_s lk_shim push-no-write "mkdir -p '$TMP/lkg-z-work' && ln -s '$TMP/lkg-not-made/file' '$TMP/lkg-z-work/names' || exit 1" \
+  "printf '%s\\n' '$TMP/lkg-z-work'"
 out=$(printf '%s\n' "$lk_line" | ( PATH="$lk_s:$PATH"; export PATH; lk_pre_push "$lk_d" ))
 [ "$out" != 0 ] && grep -q "the hook's temporary directory could not be written" "$TMP/lkerr" && z11=ok || z11="exit=$out"
 
 # An expression anchored at a line's start finds a line a commit adds, as it finds the same
 # line staged: the patch's own `+` is not part of the line. By --commits, and by a push.
-r=$(leak_repo lkg-z-anchored); printf 'clean\nZq_Start of a line\n' > "$r/a.md"; lk_stage "$r" a.md
+fixture r leak_repo lkg-z-anchored; printf 'clean\nZq_Start of a line\n' > "$r/a.md"; lk_stage "$r" a.md
 out=$(run_leak "$r" "$LKG_PAT2" "" "" --staged); z12=$(lk_report 1 'LEAK [fail] a.md line(s): 2')
 lk_ci "$r" 'adds an anchored line'
 out=$(run_leak "$r" "$LKG_PAT2" "" "" --commits HEAD --not HEAD~1)
@@ -12979,7 +13026,7 @@ out=$(LK_PAT="$LKG_PAT2" lk_git_in "$lk_p" push -q origin HEAD:refs/heads/anchor
 
 # CI: a title or body with CRLF line ends is scanned as its lines, so an expression that ends
 # in `$` still finds the end of one.
-r=$(leak_repo lkg-z-crlf); printf 'one\n' > "$r/a.md"; lk_ci "$r" 'a clean commit'
+fixture r leak_repo lkg-z-crlf; printf 'one\n' > "$r/a.md"; lk_ci "$r" 'a clean commit'
 out=$(lk_pr "$r" false "$(base64 < "$LKG_PAT2" | tr -d '\n')" HEAD~1 a-branch 'a title' '"a body\r\nthat ends in Zq_End\r\nand goes on"')
 z9=$(lk_report 1 'LEAK [fail] input line(s): 3')
 
@@ -13062,24 +13109,24 @@ else
   for ghg_x in "raise RuntimeError('Zq_Exact')|RuntimeError" "raise SystemExit(1)|SystemExit" \
                "raise SystemExit(0)|SystemExit" "raise SystemExit('Zq_Exact')|SystemExit" \
                "raise KeyboardInterrupt|KeyboardInterrupt"; do
-    ghg_f=$(ghg_fake crash 'def run(argv, data):' "    ${ghg_x%|*}")
+    fixture ghg_f ghg_fake crash 'def run(argv, data):' "    ${ghg_x%|*}"
     out=$(ghg_run "$ghg_f"); p3="$p3 $(ghg_blocked "$out" "failed with ${ghg_x#*|} before it could decide")"
   done
-  ghg_f=$(ghg_fake import-crash "raise ValueError('Zq_Exact')")
+  fixture ghg_f ghg_fake import-crash "raise ValueError('Zq_Exact')"
   out=$(ghg_run "$ghg_f"); p3="$p3 $(ghg_blocked "$out" 'could not start (ValueError)')"
 
   # What the module returns, when it is not a decision.
   p4=""
   for ghg_x in '(1, "", "")' '(0, "Zq_Exact", "")' '(0, "{\"decision\": \"approve\"}", "")' \
                '(True, "", "")' '(0, "", None)' 'None' '(2, "", "")'; do
-    ghg_f=$(ghg_fake returns 'def run(argv, data):' "    return $ghg_x")
+    fixture ghg_f ghg_fake returns 'def run(argv, data):' "    return $ghg_x"
     out=$(ghg_run "$ghg_f"); p4="$p4 $(ghg_blocked "$out")"
   done
   # A stray print is discarded, and a well-formed warning passes as the one thing on stdout.
-  ghg_f=$(ghg_fake prints 'def run(argv, data):' "    print('Zq_Exact')" '    return (0, "", "")')
+  fixture ghg_f ghg_fake prints 'def run(argv, data):' "    print('Zq_Exact')" '    return (0, "", "")'
   out=$(ghg_run "$ghg_f")
   [ "$out" = 0 ] && [ ! -s "$TMP/ghgout" ] && p5=ok || p5="print-exit=$out"
-  ghg_f=$(ghg_fake warns 'def run(argv, data):' '    return (0, "{\"systemMessage\": \"a warning\"}", "")')
+  fixture ghg_f ghg_fake warns 'def run(argv, data):' '    return (0, "{\"systemMessage\": \"a warning\"}", "")'
   out=$(ghg_run "$ghg_f")
   [ "$out" = 0 ] && [ "$(cat "$TMP/ghgout")" = '{"systemMessage": "a warning"}' ] && p5="$p5 ok" || p5="$p5 warn-exit=$out"
 
@@ -14991,17 +15038,17 @@ json.dump({"hooks": {"PreToolUse": [e]}}, open(sys.argv[1], "w"))' "$ghg_ih/.cla
   grep -Fq "$ghg_ih/.claude/settings.json holds the entry." "$TMP/ghgiout" || i1="$i1+not-found-held"
 
   # An older version is refused, and current stays.
-  ghg_c=$(ghg_checkout old)
+  fixture ghg_c ghg_checkout old
   sed 's/^GH_GUARD_VERSION = .*/GH_GUARD_VERSION = 0/' "$GHG_HOOK/gh_guard_lib.py" > "$ghg_c/scripts/claude-hooks/gh_guard_lib.py"
   out=$(ghg_install "$ghg_c" "$ghg_ih" --python "$GHG_PY")
   [ "$out" = 1 ] && grep -q 'newer than this checkout' "$TMP/ghgierr" && [ "$(readlink "$ghg_data/current")" = "$ghg_cur" ] && i2=ok || i2="exit=$out"
 
   # A newer version that does not compile, or does not decide, leaves the old one running.
-  ghg_c=$(ghg_checkout broken)
+  fixture ghg_c ghg_checkout broken
   { cat "$GHG_HOOK/gh_guard_lib.py"; printf 'def broken(:\n'; } | sed 's/^GH_GUARD_VERSION = .*/GH_GUARD_VERSION = 999/' > "$ghg_c/scripts/claude-hooks/gh_guard_lib.py"
   out=$(ghg_install "$ghg_c" "$ghg_ih" --python "$GHG_PY")
   [ "$out" = 1 ] && grep -q 'did not compile' "$TMP/ghgierr" && [ "$(readlink "$ghg_data/current")" = "$ghg_cur" ] && i3=ok || i3="exit=$out"
-  ghg_c=$(ghg_checkout opens)
+  fixture ghg_c ghg_checkout opens
   sed -e 's/^GH_GUARD_VERSION = .*/GH_GUARD_VERSION = 999/' -e 's/^    if not mentions_gh(command):$/    if True:/' "$GHG_HOOK/gh_guard_lib.py" > "$ghg_c/scripts/claude-hooks/gh_guard_lib.py"
   out=$(ghg_install "$ghg_c" "$ghg_ih" --python "$GHG_PY")
   [ "$out" = 1 ] && grep -q 'did not block a gh it cannot account for' "$TMP/ghgierr" && [ "$(readlink "$ghg_data/current")" = "$ghg_cur" ] || i3="$i3+opens-exit=$out"
@@ -15055,7 +15102,7 @@ fi
 #      no Claude Code configuration, so the other cases take the skip.
 ghg_case registration "the gh guard's registration check names each fault in the settings, the install and the probe"
 ghg_reg_repo() {  # $1 = name. leak_repo, with the hook and its installer beside the guard, untracked.
-  r=$(leak_repo "$1"); mkdir -p "$r/scripts/claude-hooks"
+  fixture r leak_repo "$1"; mkdir -p "$r/scripts/claude-hooks"
   cp "$GHG_HOOK/gh_guard.py" "$GHG_HOOK/gh_guard_lib.py" "$r/scripts/claude-hooks/"
   cp "$ROOT/scripts/install-gh-hook.sh" "$r/scripts/"
   printf 'scripts/claude-hooks/\nscripts/install-gh-hook.sh\n' >> "$r/.git/info/exclude"
@@ -15097,11 +15144,11 @@ if [ -z "$GHG_PY" ]; then
   note_skip "gh-guard/registration-guard" "no python3 on PATH"
 else
   # No configuration: skipped, and said on the clean line.
-  r=$(ghg_reg_repo lkg-g-skip); out=$(run_leak "$r")
+  fixture r ghg_reg_repo lkg-g-skip; out=$(run_leak "$r")
   [ "$out" = 0 ] && grep -q 'private patterns loaded, gh guard skipped: no Claude Code configuration on this machine$' "$TMP/lkout" \
     && g0=ok || g0="exit=$out"
   # A configuration without the entry fails, --no-hook-check exempts it, and the entry passes.
-  r=$(ghg_reg_repo lkg-g-main); ghg_h="$TMP/ghg-rhome"; mkdir -p "$ghg_h/.claude"
+  fixture r ghg_reg_repo lkg-g-main; ghg_h="$TMP/ghg-rhome"; mkdir -p "$ghg_h/.claude"
   g1=$(ghg_reg "$r" "$ghg_h" 'no PreToolUse entry in the user or managed settings runs the gh guard')
   out=$(run_leak "$r" "" "$ghg_h" "" --no-hook-check)
   [ "$out" = 0 ] && grep -q 'private patterns loaded, hooks not checked$' "$TMP/lkout" && g2=ok || g2="exit=$out"
@@ -15119,7 +15166,7 @@ else
   # cannot start, one that speaks on a pass, and one that exits with a code it never uses.
   ghg_origin "$r" 1 nohook; g7=$(ghg_reg "$r" "$ghg_h" 'origin/main:scripts/claude-hooks/gh_guard.py cannot be read')
   ( cd "$r" && git update-ref refs/remotes/origin/main HEAD ) >/dev/null 2>&1
-  r2=$(leak_repo lkg-g-none); g8=$(ghg_reg "$r2" "$ghg_h" 'this checkout holds no scripts/claude-hooks/gh_guard.py')
+  fixture r2 leak_repo lkg-g-none; g8=$(ghg_reg "$r2" "$ghg_h" 'this checkout holds no scripts/claude-hooks/gh_guard.py')
   printf 'def broken(:\n' >> "$r/scripts/claude-hooks/gh_guard_lib.py"
   g9=$(ghg_reg "$r" "$ghg_h" 'the check could not run: gate-sdd gh guard: blocked. The hook could not start (SyntaxError)')
   # Version 0, below the install's, so the reference's bytes are not compared and the remark is
@@ -15171,7 +15218,7 @@ vbump_repo() {
 }
 run_vbump() { ( cd "$1" && python3 scripts/check-version-bump.py HEAD~1 >/dev/null 2>"$TMP/vberr"; printf '%s' "$?" ) }
 
-r=$(vbump_repo vb-shipped)
+fixture r vbump_repo vb-shipped
 out=$(run_vbump "$r"); err=$(cat "$TMP/vberr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *"skills/spec/SKILL.md"*) c2=ok ;; *) c2=no ;; esac
@@ -15376,12 +15423,12 @@ EOF
 run_allowlist() { ( cd "$1" && python3 -O scripts/check-reviewer-allow-list.py >"$TMP/alout" 2>"$TMP/alerr"; printf '%s' "$?" ) }
 
 # Coverage rule: control (containment: check-version-bump is extra on allow-list, passes)
-r=$(allowlist_repo al-control)
+fixture r allowlist_repo al-control
 out=$(run_allowlist "$r")
 [ "$out" = "0" ] && c_al0=ok || c_al0=no
 
 # Missing validator: absent from allow-list fails closed and names validator and file
-r=$(allowlist_repo al-missing)
+fixture r allowlist_repo al-missing
 printf -- '- Validators: ./scripts/check-leakage.sh, ./scripts/check-manifests.py, ./scripts/check-contract-path.py\n' > "$r/.steering/tech.md"
 out=$(run_allowlist "$r"); err=$(cat "$TMP/alerr")
 [ "$out" = "1" ] && c_al1=ok || c_al1=no
@@ -15393,7 +15440,7 @@ case "$err" in *"gate-sdd-reviewer.md"*) c_al3=ok ;; *) c_al3=no ;; esac
      "control=$c_al0 missing-code=$c_al1 missing-err=$c_al2 file-named=$c_al3"
 
 # Category rule: dropped category fails and names category and file
-r=$(allowlist_repo al-drop-cat)
+fixture r allowlist_repo al-drop-cat
 cat > "$r/reviewers/ts-reviewer.md" << 'EOF'
 ## Bash policy
 
@@ -15408,12 +15455,12 @@ case "$err" in *"ts-reviewer.md"*) c_cat2=ok ;; *) c_cat2=no ;; esac
 
 # Category rule: stack-specific category 3 spellings pass in control repo
 # al-control already exercises all three spellings (package manager's list command, environment's package listing, SDK version command)
-r_ctrl=$(allowlist_repo al-cat-spellings)
+fixture r_ctrl allowlist_repo al-cat-spellings
 out=$(run_allowlist "$r_ctrl")
 [ "$out" = "0" ] && c_cat3=ok || c_cat3=no
 
 # Category rule: bare N/A fails, reasoned N/A passes
-r_bare=$(allowlist_repo al-cat-bare)
+fixture r_bare allowlist_repo al-cat-bare
 cat > "$r_bare/.claude/agents/gate-sdd-reviewer.md" << 'EOF'
 ## Bash policy
 
@@ -15436,7 +15483,7 @@ case "$err" in *"installed version"*) c_cat5=ok ;; *) c_cat5=no ;; esac
 case "$err" in *"gate-sdd-reviewer.md"*) c_cat6=ok ;; *) c_cat6=no ;; esac
 
 # Category rule: reasoned N/A passes
-r_reasoned=$(allowlist_repo al-cat-reasoned)
+fixture r_reasoned allowlist_repo al-cat-reasoned
 out=$(run_allowlist "$r_reasoned")
 [ "$out" = "0" ] && c_cat7=ok || c_cat7=no
 
@@ -15498,7 +15545,7 @@ run_bt() { ( cd "$1" && BACKLOG_TRACKER_ISSUES=issues.txt python3 -O scripts/che
 
 # Control: the list agrees with the tracker. #11 is closed and cited in a `Why here` cell,
 # which is correct and must stay silent.
-r=$(bt_repo bt-ok); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN"
+fixture r bt_repo bt-ok; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN"
 out=$(run_bt "$r"); btout=$(cat "$TMP/btout")
 [ "$out" = "0" ] && c0=ok || c0=no
 # AC6: the success line says what it examined. "Nothing to check" and "checked, clean" sharing
@@ -15507,7 +15554,7 @@ case "$btout" in *"3 open issue"*) c1=ok ;; *) c1=no ;; esac
 case "$btout" in *"2 row"*) c2=ok ;; *) c2=no ;; esac
 
 # AC1: an open issue nobody put in the list.
-r=$(bt_repo bt-absent); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "14 OPEN"
+fixture r bt_repo bt-absent; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "14 OPEN"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 [ "$out" = "1" ] && c3=ok || c3=no
 case "$err" in *"#14"*) c4=ok ;; *) c4=no ;; esac
@@ -15517,7 +15564,7 @@ case "$err" in *"#14"*) c4=ok ;; *) c4=no ;; esac
 case "$err" in *"#11"*) c5=no ;; *) c5=ok ;; esac
 
 # AC2: an Item cell citing work that has finished.
-r=$(bt_repo bt-closed); bt_issues "$r" "10 CLOSED" "11 CLOSED" "12 OPEN" "13 OPEN"
+fixture r bt_repo bt-closed; bt_issues "$r" "10 CLOSED" "11 CLOSED" "12 OPEN" "13 OPEN"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 [ "$out" = "1" ] && c6=ok || c6=no
 case "$err" in *"#10"*) c7=ok ;; *) c7=no ;; esac
@@ -15556,41 +15603,41 @@ bt_check() { # bt_check <label> <exit> <needle>
 bt_bad=
 
 # The tracker cannot be reached at all.
-r=$(bt_repo bt-nogh); out=$(run_bt_nogh "$r"); bt_check nogh "$out" "tracker cannot be reached"
+fixture r bt_repo bt-nogh; out=$(run_bt_nogh "$r"); bt_check nogh "$out" "tracker cannot be reached"
 
 # `- Docs:` names another repository, so the document is not local. Reading its absence as
 # "no rows to check" would be the false GREEN in the direction this guard exists to close.
-r=$(bt_repo bt-remote "https://example.invalid/docs"); bt_issues "$r" "10 OPEN"
+fixture r bt_repo bt-remote "https://example.invalid/docs"; bt_issues "$r" "10 OPEN"
 out=$(run_bt "$r"); bt_check remote "$out" "names another repository"
 
 # The document is simply not there.
-r=$(bt_repo bt-nofile); bt_issues "$r" "10 OPEN"; rm "$r/docs/BACKLOG.md"
+fixture r bt_repo bt-nofile; bt_issues "$r" "10 OPEN"; rm "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); bt_check nofile "$out" "BACKLOG.md does not exist"
 
 # An empty issue list. Both directions would pass with nothing to compare.
-r=$(bt_repo bt-noissues); : > "$r/issues.txt"
+fixture r bt_repo bt-noissues; : > "$r/issues.txt"
 out=$(run_bt "$r"); bt_check empty "$out" "not agreement"
 
 # An issue list that cannot be parsed is not an empty issue list, and must not be read as one.
-r=$(bt_repo bt-garbage); printf 'not-an-issue\n' > "$r/issues.txt"
+fixture r bt_repo bt-garbage; printf 'not-an-issue\n' > "$r/issues.txt"
 out=$(run_bt "$r"); bt_check garbage "$out" "OPEN|CLOSED"
 
 # A document with no table at all: the header carrying the `Item` column is what the
 # finished-work direction binds to, so its absence is the precise diagnosis.
-r=$(bt_repo bt-nohdr2); bt_issues "$r" "10 OPEN"
+fixture r bt_repo bt-nohdr2; bt_issues "$r" "10 OPEN"
 printf '# Product backlog\n\nNo table here yet.\n' > "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); bt_check noheader "$out" "no table header"
 
 # A header WITH an Item column but no rows under it. Both loops run zero times and the success
 # line would read `0 row(s), no drift` — a guard certifying a comparison it never made.
-r=$(bt_repo bt-norows); bt_issues "$r" "10 OPEN"
+fixture r bt_repo bt-norows; bt_issues "$r" "10 OPEN"
 { printf '# Product backlog\n\n'
   printf '| # | Item | Blocks | Rough size | Why here |\n'
   printf '| :-- | :-- | :-- | :-- | :-- |\n'; } > "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); bt_check norows "$out" "no ordered rows"
 
 # No steering file, so the document directory cannot be resolved.
-r=$(bt_repo bt-nosteer); bt_issues "$r" "10 OPEN"; rm "$r/.steering/tech.md"
+fixture r bt_repo bt-nosteer; bt_issues "$r" "10 OPEN"; rm "$r/.steering/tech.md"
 out=$(run_bt "$r"); bt_check nosteer "$out" ".steering/tech.md does not exist"
 
 [ -z "$bt_bad" ] && report "check-backlog-tracker refuses every input it cannot check" ok \
@@ -15606,7 +15653,7 @@ out=$(run_bt "$r"); bt_check nosteer "$out" ".steering/tech.md does not exist"
 # guard's own fail-open, and the same lesson as Item versus `Why here` one section over.
 #
 # So only the FIRST citation on a `- ` entry line exempts anything.
-r=$(bt_repo bt-exempt); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN" "21 OPEN"
+fixture r bt_repo bt-exempt; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN" "21 OPEN"
 {
   printf '\n## Open, not planned\n\n'
   printf -- '- **#20** - held against a falsifier rather than planned. Rejected while specing #21.\n'
@@ -15620,7 +15667,7 @@ case "$err" in *"#20"*) c2=no ;; *) c2=ok ;; esac
 
 # And the success line NAMES what it excluded, so a section that silently swallows more than it
 # lists is visible rather than inferred: #11 is cited in #20's reason and must not appear.
-r=$(bt_repo bt-exempt-count); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN"
+fixture r bt_repo bt-exempt-count; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN"
 {
   printf '\n## Open, not planned\n\n'
   printf -- '- **#20** - held against a falsifier. Rejected while specing #11, which shipped.\n'
@@ -15653,7 +15700,7 @@ bt_table() { # bt_table <repo> <header-line> <row-lines...>
 }
 
 # A column before Item. Direction B must still find the closed issue in the Item cell.
-r=$(bt_repo bt-col); bt_issues "$r" "10 CLOSED" "12 OPEN"
+fixture r bt_repo bt-col; bt_issues "$r" "10 CLOSED" "12 OPEN"
 bt_table "$r" '| # | Epic | Item | Rough size | Why here |' \
   '| 1 | EPIC-1 | A live item - **#10** | ~1 issue | #12 is cited here so it is known. |'
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
@@ -15661,7 +15708,7 @@ out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 case "$err" in *"#10"*) c1=ok ;; *) c1=no ;; esac
 
 # A header with no Item column at all: fail closed rather than guess an index.
-r=$(bt_repo bt-nohdr); bt_issues "$r" "10 OPEN"
+fixture r bt_repo bt-nohdr; bt_issues "$r" "10 OPEN"
 bt_table "$r" '| # | Thing | Blocks | Rough size | Why here |' \
   '| 1 | A live item - **#10** | - | ~1 issue | Why. |'
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr"); btout=$(cat "$TMP/btout")
@@ -15670,7 +15717,7 @@ case "$err" in *"Item"*) c3=ok ;; *) c3=no ;; esac
 case "$btout" in *"no drift"*) c4=no ;; *) c4=ok ;; esac
 
 # A row indented by one space renders identically and must not disappear.
-r=$(bt_repo bt-indent); bt_issues "$r" "10 CLOSED" "12 OPEN"
+fixture r bt_repo bt-indent; bt_issues "$r" "10 CLOSED" "12 OPEN"
 bt_table "$r" '| # | Item | Blocks | Rough size | Why here |' \
   ' | 1 | A live item - **#10** | - | ~1 issue | #12 is cited here. |'
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
@@ -15679,7 +15726,7 @@ case "$err" in *"#10"*) c6=ok ;; *) c6=no ;; esac
 
 # An exclusion whose issue has since closed is a hand-written claim nothing compares —
 # #14's and #23's class reappearing inside the fix for it.
-r=$(bt_repo bt-stale-exempt); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 CLOSED"
+fixture r bt_repo bt-stale-exempt; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 CLOSED"
 { printf '\n## Open, not planned\n\n'; printf -- '- **#20** - held against a falsifier.\n'; } >> "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 [ "$out" = "1" ] && c7=ok || c7=no
@@ -15687,7 +15734,7 @@ case "$err" in *"#20"*) c8=ok ;; *) c8=no ;; esac
 
 # An Item cell citing a number this tracker does not have — a typo, a pull request, another
 # repository. `--state all` means absence is knowledge, not ignorance.
-r=$(bt_repo bt-unknown); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN"
+fixture r bt_repo bt-unknown; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN"
 sed -i.bak 's/\*\*#12\*\*/**#1999** (formerly **#12**)/' "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 [ "$out" = "1" ] && c9=ok || c9=no
@@ -15695,7 +15742,7 @@ case "$err" in *"#1999"*) c10=ok ;; *) c10=no ;; esac
 
 # The success line names what it excluded. A count alone leaves the CI log unable to say
 # WHICH issues were waved through — G-8.
-r=$(bt_repo bt-names); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN"
+fixture r bt_repo bt-names; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN"
 { printf '\n## Open, not planned\n\n'; printf -- '- **#20** - held against a falsifier.\n'; } >> "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); btout=$(cat "$TMP/btout")
 [ "$out" = "0" ] && c11=ok || c11=no
@@ -15703,7 +15750,7 @@ case "$btout" in *"#20"*) c12=ok ;; *) c12=no ;; esac
 
 # A sub-bullet under an entry is continuation prose, not an entry of its own — the same shape
 # case 130 closed one level up, at the reason rather than the indent.
-r=$(bt_repo bt-subbullet); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN" "21 OPEN"
+fixture r bt_repo bt-subbullet; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "20 OPEN" "21 OPEN"
 { printf '\n## Open, not planned\n\n'
   printf -- '- **#20** - held against a falsifier rather than planned work.\n'
   printf -- '  - Blocked on #21, which nobody has placed.\n'; } >> "$r/docs/BACKLOG.md"
@@ -15733,7 +15780,7 @@ case "$err" in *"#21"*) c14=ok ;; *) c14=no ;; esac
 # the day someone "fixes" the section by wiring it into `cited`.
 
 # AC6: an Item cell citing a closed issue. The remedy names BOTH outcomes.
-r=$(bt_repo bt-remedy); bt_issues "$r" "10 CLOSED" "11 CLOSED" "12 OPEN" "13 OPEN"
+fixture r bt_repo bt-remedy; bt_issues "$r" "10 CLOSED" "11 CLOSED" "12 OPEN" "13 OPEN"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
 [ "$out" = "1" ] && c0=ok || c0=no
 case "$err" in *"Discharged since last refinement"*) c1=ok ;; *) c1=no ;; esac
@@ -15752,7 +15799,7 @@ case "$err" in *"row survives"*) c3=ok ;; *) c3=no ;; esac
 # beside the `## Unshaped` line in the absent direction. What flipped: c5 ok -> no and c4
 # ok -> no — #22 stops being reported and the run reports `no drift`, i.e. the exemption is
 # granted and the guard says the list agrees with the tracker. Reverted.
-r=$(bt_repo bt-discharge); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "22 OPEN"
+fixture r bt_repo bt-discharge; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "22 OPEN"
 { printf '\n## Discharged since last refinement\n\n'
   printf -- '- **#22** - row 4, 2026-09-21 - folded into row 1.\n'; } >> "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
@@ -15762,7 +15809,7 @@ case "$err" in *"#22"*) c5=ok ;; *) c5=no ;; esac
 # The same document with #22 CLOSED is the ordinary case — a discharge line citing finished
 # work — and it must be silent. A guard that reports every discharge it can see is a guard
 # switched off on the first refinement after it ships.
-r=$(bt_repo bt-discharge-ok); bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "22 CLOSED"
+fixture r bt_repo bt-discharge-ok; bt_issues "$r" "10 OPEN" "11 CLOSED" "12 OPEN" "13 OPEN" "22 CLOSED"
 { printf '\n## Discharged since last refinement\n\n'
   printf -- '- **#22** - row 4, 2026-09-21 - shipped as #99.\n'; } >> "$r/docs/BACKLOG.md"
 out=$(run_bt "$r"); err=$(cat "$TMP/bterr")
@@ -15879,7 +15926,9 @@ grep -Fq '"EPICS.md"' "$ds_script" && c10=stale || c10=ok
 cascade_repo() {
   m=${2-}
   r="$TMP/$1"; mkdir -p "$r/scripts" "$r/.steering" "$r/docs"
-  [ -f "$ROOT/assets/check-document-cascade.py" ] && cp "$ROOT/assets/check-document-cascade.py" "$r/scripts/" && chmod +x "$r/scripts/check-document-cascade.py"
+  if [ -f "$ROOT/assets/check-document-cascade.py" ]; then
+    cp "$ROOT/assets/check-document-cascade.py" "$r/scripts/"; chmod +x "$r/scripts/check-document-cascade.py"
+  fi
   d=${3:-docs/}
   mkdir -p "$r/$d"
   {
@@ -15894,11 +15943,11 @@ cascade_repo() {
 run_cascade() { ( cd "$1" && python3 scripts/check-document-cascade.py >"$TMP/cout" 2>"$TMP/cerr"; printf '%s' "$?" ) }
 
 # 1. bootstrap mode exits 0 without requiring documents
-r=$(cascade_repo cas-boot bootstrap)
+fixture r cascade_repo cas-boot bootstrap
 out=$(run_cascade "$r"); [ "$out" = "0" ] && c0=ok || c0=no
 
 # 2. minimum mode with matching SHA on DESIGN and BACKLOG exits 0
-r=$(cascade_repo cas-min minimum)
+fixture r cascade_repo cas-min minimum
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -15907,7 +15956,7 @@ printf '# Backlog\n\n- Reconciled against PRD: %s\n' "$sha" > "$r/docs/BACKLOG.m
 out=$(run_cascade "$r"); [ "$out" = "0" ] && c1=ok || c1=no
 
 # 3. full mode with matching SHA on all four documents exits 0; NORTH_STAR carrying no line is accepted
-r=$(cascade_repo cas-full full)
+fixture r cascade_repo cas-full full
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -15925,7 +15974,7 @@ out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *CONTRACT.md*) c4=ok ;; *) c4=no ;; esac
 
 # 5. minimum mode missing reconciliation line on DESIGN.md fails and names DESIGN.md
-r=$(cascade_repo cas-min-noline minimum)
+fixture r cascade_repo cas-min-noline minimum
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -15936,7 +15985,7 @@ out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *DESIGN.md*) c6=ok ;; *) c6=no ;; esac
 
 # 6. malformed reconciliation line fails
-r=$(cascade_repo cas-min-badsha minimum)
+fixture r cascade_repo cas-min-badsha minimum
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -15949,7 +15998,7 @@ case "$err" in *not-a-valid-sha*) c8b=ok ;; *) c8b=no ;; esac
 [ "$c8a$c8b" = "okok" ] && c8=ok || c8=no
 
 # 7. stale SHA fails, naming document, recorded sha, and current PRD sha
-r=$(cascade_repo cas-min-stale minimum)
+fixture r cascade_repo cas-min-stale minimum
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 old_sha=$( cd "$r" && git rev-parse HEAD )
@@ -15966,7 +16015,7 @@ case "$err" in *DESIGN.md*) c10c=ok ;; *) c10c=no ;; esac
 [ "$c10a$c10b$c10c" = "okokok" ] && c10=ok || c10=no
 
 # 8. uncommitted modifications to PRD.md fail closed
-r=$(cascade_repo cas-min-dirty minimum)
+fixture r cascade_repo cas-min-dirty minimum
 echo "Initial PRD" > "$r/docs/PRD.md"
 ( cd "$r" && git add docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -15996,11 +16045,11 @@ sib_reconcile() { # sib_reconcile <docs dir> <sha>
 
 # 1. #368's reproduction: `- Docs: ../docs` beside the project passes.
 mkdir -p "$TMP/sib368"
-sib_docs_repo "$TMP/sib368/docs"
+fixture_at sib_docs_repo "$TMP/sib368/docs"
 sha=$( cd "$TMP/sib368/docs" && git rev-parse HEAD )
 sib_reconcile "$TMP/sib368/docs" "$sha"
 ( cd "$TMP/sib368/docs" && git add . && git commit -qm rest )
-r=$(cascade_repo sib368/app minimum ../docs)
+fixture r cascade_repo sib368/app minimum ../docs
 out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "0" ] && c1=ok || c1="no($err)"
 
@@ -16021,12 +16070,12 @@ case "$out:$err" in 1:*uncommitted*) c3=ok ;; *) c3="no($out $err)" ;; esac
 mkdir -p "$TMP/sib368-plain/docs"
 printf '# PRD\n' > "$TMP/sib368-plain/docs/PRD.md"
 sib_reconcile "$TMP/sib368-plain/docs" "$sha"
-r=$(cascade_repo sib368-plain/app minimum ../docs)
+fixture r cascade_repo sib368-plain/app minimum ../docs
 out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 case "$out:$err" in 1:*PRD.md*"not a git repository"*) c4=ok ;; *) c4="no($out $err)" ;; esac
 
 # 5. A docs subdirectory of the project's own repository resolves the project's commit.
-r=$(cascade_repo cas-sub minimum product/docs)
+fixture r cascade_repo cas-sub minimum product/docs
 echo "Initial PRD" > "$r/product/docs/PRD.md"
 ( cd "$r" && git add product/docs/PRD.md && git commit -qm "add PRD" )
 sha=$( cd "$r" && git rev-parse HEAD )
@@ -16035,11 +16084,11 @@ out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "0" ] && c5=ok || c5="no($err)"
 
 # 6. A `docs/` that is a git submodule of the project resolves the submodule's commit.
-sib_docs_repo "$TMP/sub368-src"
+fixture_at sib_docs_repo "$TMP/sub368-src"
 sha=$( cd "$TMP/sub368-src" && git rev-parse HEAD )
 sib_reconcile "$TMP/sub368-src" "$sha"
 ( cd "$TMP/sub368-src" && git add . && git commit -qm rest )
-r=$(cascade_repo sub368-app minimum docs/)
+fixture r cascade_repo sub368-app minimum docs/
 rmdir "$r/docs"
 ( cd "$r" && git -c protocol.file.allow=always submodule add -q "$TMP/sub368-src" docs ) >/dev/null 2>&1
 out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
@@ -16062,7 +16111,7 @@ out=$(run_cascade "$r"); err=$(cat "$TMP/cerr")
 # is read, so a squash merge or a shallow clone cannot move the verdict.
 adopt() { printf -- '- Specs before bootstrap: %s\n' "$2" >> "$1/.steering/tech.md"; }
 adopted_tree() { # adopted_tree <name> — the issue's tree: three live specs, two archived, CONTRACT.md alone
-  r=$(init_tree "$1" bootstrap)
+  fixture r init_tree "$1" bootstrap
   for s in 3-login 7-export 12-search; do spec_in "$r/.specs/$s"; done
   for s in 15-audit 21-billing; do spec_in "$r/.specs/_archive/$s"; done
   mkdir -p "$r/docs"; printf 'x\n' > "$r/docs/CONTRACT.md"
@@ -16071,7 +16120,7 @@ adopted_tree() { # adopted_tree <name> — the issue's tree: three live specs, t
 ADOPTED='3-login, 7-export, 12-search, 15-audit, 21-billing'
 
 # RED before the fix, for the reproduction's reason: the line is unread, and five specs exist.
-r=$(adopted_tree ds-adopt-exact); adopt "$r" "$ADOPTED"
+fixture r adopted_tree ds-adopt-exact; adopt "$r" "$ADOPTED"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c1=ok || c1="no($(cat "$TMP/derr"))"
 # The success line says the window is a mid-life one, so a log shows it is not a fresh install.
 s=$(sout_docset "$r"); case "$s" in *"5 spec(s)"*"Specs before bootstrap"*) c2=ok ;; *) c2="no($s)" ;; esac
@@ -16081,24 +16130,24 @@ cp "$ROOT/assets/check-document-cascade.py" "$r/scripts/"
 
 # A new spec the line does not name ends the window: live, archived, and with only a spec.md on
 # disk (no git here, so "written" is the only state there is — committed or not is the same).
-r=$(adopted_tree ds-adopt-new); adopt "$r" "$ADOPTED"; spec_in "$r/.specs/30-new"
+fixture r adopted_tree ds-adopt-new; adopt "$r" "$ADOPTED"; spec_in "$r/.specs/30-new"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c4=ok || c4=no
 case "$err" in *"already exist"*30-new*) c5=ok ;; *) c5="no($err)" ;; esac
 # The remedy is the documents, never the line extended: no `- Specs before bootstrap: <names>`
 # is written out for the session to paste. C4.
 case "$err" in *"Specs before bootstrap: "*) c6="no($err)" ;; *) c6=ok ;; esac
-r=$(adopted_tree ds-adopt-new-arch); adopt "$r" "$ADOPTED"; spec_in "$r/.specs/_archive/30-new"
+fixture r adopted_tree ds-adopt-new-arch; adopt "$r" "$ADOPTED"; spec_in "$r/.specs/_archive/30-new"
 out=$(run_docset "$r"); [ "$out" = "1" ] && c7=ok || c7=no
 
 # A name with no directory of that exact name fails, even on a tree with no spec at all —
 # which passes today, because the line is unread. The comparison is exact: on a case-insensitive
 # filesystem `7-Export` would find `7-export` through a path lookup.
-r=$(init_tree ds-adopt-ghost bootstrap); adopt "$r" "40-later"
+fixture r init_tree ds-adopt-ghost bootstrap; adopt "$r" "40-later"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c8=ok || c8=no
 case "$err" in *40-later*misspelt*) c9=ok ;; *) c9="no($err)" ;; esac
-r=$(adopted_tree ds-adopt-case); adopt "$r" '3-login, 7-Export, 12-search, 15-audit, 21-billing'
+fixture r adopted_tree ds-adopt-case; adopt "$r" '3-login, 7-Export, 12-search, 15-audit, 21-billing'
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c10=ok || c10=no
 # Both halves of a misspelling in ONE run: the unknown name and the real directory it missed.
@@ -16106,7 +16155,7 @@ case "$err" in *7-Export*7-export*|*7-export*7-Export*) c11=ok ;; *) c11="no($er
 
 # A named spec in both places is one name with two specs: one of them was written after the
 # declaration, or an archive sweep was left half done. Neither is a pass.
-r=$(adopted_tree ds-adopt-both); adopt "$r" "$ADOPTED"; spec_in "$r/.specs/15-audit"
+fixture r adopted_tree ds-adopt-both; adopt "$r" "$ADOPTED"; spec_in "$r/.specs/15-audit"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c12=ok || c12=no
 case "$err" in *".specs/15-audit"*".specs/_archive/15-audit"*|*".specs/_archive/15-audit"*".specs/15-audit"*) c13=ok ;; *) c13="no($err)" ;; esac
@@ -16117,27 +16166,27 @@ case "$err" in *".specs/15-audit"*".specs/_archive/15-audit"*|*".specs/_archive/
 # every spec on disk exactly, so only the trailing empty entry can fail it (found in review).
 c14=ok
 for v in '7-a,,8-b' '7-a,' '../7-a' '7-a/spec.md' '.' '..'; do
-  r=$(init_tree "ds-adopt-bad-$(printf '%s' "$v" | tr -c 'a-z0-9' '_')" bootstrap); adopt "$r" "$v"
+  fixture r init_tree "ds-adopt-bad-$(printf '%s' "$v" | tr -c 'a-z0-9' '_')" bootstrap; adopt "$r" "$v"
   out=$(run_docset "$r"); err=$(cat "$TMP/derr")
   [ "$out" = "1" ] || c14="no($v: passed)"
   case "$err" in *"not a spec directory's name"*) : ;; *) c14="no($v: $err)" ;; esac
 done
-r=$(adopted_tree ds-adopt-bad-only); adopt "$r" "$ADOPTED,"
+fixture r adopted_tree ds-adopt-bad-only; adopt "$r" "$ADOPTED,"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$out:$err" in 1:*"not a spec directory's name"*) : ;; *) c14="no(only-entry: $out $err)" ;; esac
 case "$err" in *"exact name"*|*"already exist"*) c14="no(only-entry fell through: $err)" ;; esac
 
 # Absent and empty are the same: no adoption, and today's verdicts. An empty value is the anchor
 # check's to fail, not this one's (case 409).
-r=$(init_tree ds-adopt-empty bootstrap); printf -- '- Specs before bootstrap:   \n' >> "$r/.steering/tech.md"
+fixture r init_tree ds-adopt-empty bootstrap; printf -- '- Specs before bootstrap:   \n' >> "$r/.steering/tech.md"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c15=ok || c15="no($(cat "$TMP/derr"))"
-r=$(init_tree ds-adopt-empty-spec bootstrap); printf -- '- Specs before bootstrap:\n' >> "$r/.steering/tech.md"
+fixture r init_tree ds-adopt-empty-spec bootstrap; printf -- '- Specs before bootstrap:\n' >> "$r/.steering/tech.md"
 spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); [ "$out" = "1" ] && c16=ok || c16=no
 
 # Spent: read only under `bootstrap`, as `- Target:` is. A settled project's old line changes
 # no verdict, even one that names nothing on disk.
-r=$(docset_repo ds-adopt-spent minimum); spec_in "$r/.specs/7-a-thing"; adopt "$r" "nothing-here"
+fixture r docset_repo ds-adopt-spent minimum; spec_in "$r/.specs/7-a-thing"; adopt "$r" "nothing-here"
 out=$(run_docset "$r"); [ "$out" = "0" ] && c17=ok || c17="no($(cat "$TMP/derr"))"
 
 [ "$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10$c11$c12$c13$c14$c15$c16$c17" = "okokokokokokokokokokokokokokokokok" ] \
@@ -16155,22 +16204,23 @@ out=$(run_docset "$r"); [ "$out" = "0" ] && c17=ok || c17="no($(cat "$TMP/derr")
 # adopted one. So the refusal now looks at `.specs/` and `- Docs:` before advising, and the
 # matrix at the end takes each refusal's own words, applies them, and runs the check again.
 nomode_tree() { # nomode_tree <name> — init_tree with the `- Mode:` line removed
-  r=$(init_tree "$1" bootstrap)
-  grep -v '^- Mode:' "$r/.steering/tech.md" > "$r/.steering/tech.new" && mv "$r/.steering/tech.new" "$r/.steering/tech.md"
+  fixture r init_tree "$1" bootstrap
+  grep -v '^- Mode:' "$r/.steering/tech.md" > "$r/.steering/tech.new"
+  mv "$r/.steering/tech.new" "$r/.steering/tech.md"
   echo "$r"
 }
 inception_docs() { mkdir -p "$1/docs"; for f in PRD DESIGN BACKLOG; do printf 'x\n' > "$1/docs/$f.md"; done; }
 
 # No `.specs/` at all is no spec, not an unreadable directory: the advice is `bootstrap`, and
 # the refusal still names the missing line rather than a scan it never needed.
-r=$(nomode_tree ds-nm-nospecs); rmdir "$r/.specs"
+fixture r nomode_tree ds-nm-nospecs; rmdir "$r/.specs"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c1=ok || c1=no
 case "$err" in *'`- Mode: bootstrap`'*"never assumed"*) c2=ok ;; *) c2="no($err)" ;; esac
 case "$err" in *"cannot be read"*) c3="no($err)" ;; *) c3=ok ;; esac
 
 # The issue's tree with no line: the adoption line, written out in full, or the documents.
-r=$(nomode_tree ds-nm-adopted)
+fixture r nomode_tree ds-nm-adopted
 for s in 3-login 7-export 12-search; do spec_in "$r/.specs/$s"; done
 for s in 15-audit 21-billing; do spec_in "$r/.specs/_archive/$s"; done
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
@@ -16180,20 +16230,20 @@ case "$err" in *"PRD.md (via prd)"*"declare \`minimum\`"*) c6=ok ;; *) c6="no($e
 
 # The documents written: `minimum`, never `bootstrap`, which would defer the cascade check
 # over documents that exist.
-r=$(nomode_tree ds-nm-docs); spec_in "$r/.specs/7-a-thing"; inception_docs "$r"
+fixture r nomode_tree ds-nm-docs; spec_in "$r/.specs/7-a-thing"; inception_docs "$r"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$err" in *'`- Mode: minimum`'*) c7=ok ;; *) c7="no($err)" ;; esac
 case "$err" in *'`- Mode: bootstrap`'*|*"Specs before bootstrap: "*) c8="no($err)" ;; *) c8=ok ;; esac
 
 # A spec directory whose name would not survive the line's split is named, and the adoption line
 # is not offered: written out, it would fail one run later.
-r=$(nomode_tree ds-nm-comma); spec_in "$r/.specs/7-a,b"
+fixture r nomode_tree ds-nm-comma; spec_in "$r/.specs/7-a,b"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$err" in *"7-a,b"*) c9=ok ;; *) c9="no($err)" ;; esac
 case "$err" in *"Specs before bootstrap: "*) c10="no($err)" ;; *) c10=ok ;; esac
 
 # A remote `- Docs:` keeps today's text: the remote refusal follows whatever mode is declared.
-r=$(nomode_tree ds-nm-remote); spec_in "$r/.specs/7-a-thing"
+fixture r nomode_tree ds-nm-remote; spec_in "$r/.specs/7-a-thing"
 sed 's|^- Docs: .*|- Docs: https://example.invalid/docs|' "$r/.steering/tech.md" > "$r/.steering/t" && mv "$r/.steering/t" "$r/.steering/tech.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 [ "$out" = "1" ] && c11=ok || c11=no
@@ -16207,12 +16257,12 @@ case "$cerr" in *check-document-set.py*) c14=ok ;; *) c14="no($cerr)" ;; esac
 
 # AC4. An expired `bootstrap` with no `- Target:` names `full` only after its opt-in set — and,
 # per #141, names that set as a group, not by file.
-r=$(init_tree ds-nm-expired bootstrap); spec_in "$r/.specs/7-a-thing"
+fixture r init_tree ds-nm-expired bootstrap; spec_in "$r/.specs/7-a-thing"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$err" in *"declare \`minimum\`"*"\`full\`"*opt-in*) c15=ok ;; *) c15="no($err)" ;; esac
 case "$err" in *"or \`full\` in"*) c16="no($err)" ;; *) c16=ok ;; esac
 # ...and `minimum` or `full` missing a document names the skill that writes it.
-r=$(docset_repo ds-nm-min-missing minimum); rm "$r/docs/DESIGN.md"
+fixture r docset_repo ds-nm-min-missing minimum; rm "$r/docs/DESIGN.md"
 out=$(run_docset "$r"); err=$(cat "$TMP/derr")
 case "$err" in *"DESIGN.md (via design-doc)"*) c17=ok ;; *) c17="no($err)" ;; esac
 
@@ -16223,7 +16273,7 @@ case "$err" in *"DESIGN.md (via design-doc)"*) c17=ok ;; *) c17="no($err)" ;; es
 c18=ok
 for specs in none live archived; do
   for docs in absent present; do
-    r=$(nomode_tree "ds-nm-mx-$specs-$docs")
+    fixture r nomode_tree "ds-nm-mx-$specs-$docs"
     case "$specs" in live) spec_in "$r/.specs/4-one"; spec_in "$r/.specs/9-two" ;; archived) spec_in "$r/.specs/_archive/4-one" ;; esac
     [ "$docs" = present ] && inception_docs "$r"
     out=$(run_docset "$r"); err=$(cat "$TMP/derr")
@@ -16258,21 +16308,21 @@ done
 # because a line nobody can read is wrong whichever mode it sits beside.
 c1=ok; c2=ok
 for m in bootstrap minimum; do
-  r=$(anchor_repo "anc-sbb-bold-$m" '- Owns: x')
+  fixture r anchor_repo "anc-sbb-bold-$m" '- Owns: x'
   printf -- '- Mode: %s\n- **Specs before bootstrap: 3-login**\n' "$m" >> "$r/.steering/tech.md"
   out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
   [ "$out" = "1" ] || c1="no($m)"
   case "$err" in *"Specs before bootstrap"*) : ;; *) c2="no($m: $err)" ;; esac
 done
 # An empty value is the anchor check's to fail: the set check reads it as no line at all.
-r=$(anchor_repo anc-sbb-empty '- Owns: x')
+fixture r anchor_repo anc-sbb-empty '- Owns: x'
 printf -- '- Mode: bootstrap\n- Specs before bootstrap:\n' >> "$r/.steering/tech.md"
 out=$(run_anchors "$r"); [ "$out" = "1" ] && c3=ok || c3=no
 # Correctly written passes, and absent is silent: every install without specs has no such line.
-r=$(anchor_repo anc-sbb-ok '- Owns: x')
+fixture r anchor_repo anc-sbb-ok '- Owns: x'
 printf -- '- Mode: bootstrap\n- Specs before bootstrap: 3-login, 7-export\n' >> "$r/.steering/tech.md"
 out=$(run_anchors "$r"); [ "$out" = "0" ] && c4=ok || c4="no($(cat "$TMP/aerr"))"
-r=$(anchor_repo anc-sbb-absent '- Owns: x')
+fixture r anchor_repo anc-sbb-absent '- Owns: x'
 out=$(run_anchors "$r"); [ "$out" = "0" ] && c5=ok || c5=no
 
 [ "$c1$c2$c3$c4$c5" = "okokokokok" ] \
@@ -16289,8 +16339,8 @@ out=$(run_anchors "$r"); [ "$out" = "0" ] && c5=ok || c5=no
 # make the case vacuous: no `note_skip` guard, and a filesystem without `ln -s` turns it red,
 # the safe direction, as case 14 is left.
 c1=ok; c2=ok; c3=ok
-r=$(nomode_tree ds-nm-loop-dir); rmdir "$r/.specs"; ln -s .specs "$r/.specs"
-r2=$(nomode_tree ds-nm-loop-entry); ln -s 7-a "$r2/.specs/7-a"
+fixture r nomode_tree ds-nm-loop-dir; rmdir "$r/.specs"; ln -s .specs "$r/.specs"
+fixture r2 nomode_tree ds-nm-loop-entry; ln -s 7-a "$r2/.specs/7-a"
 for t in "$r" "$r2"; do
   out=$(run_docset "$t"); err=$(cat "$TMP/derr")
   [ "$out" = "1" ] || c1="no(${t##*/})"
@@ -16489,13 +16539,13 @@ case "$out:$err" in *exit=2*:*"flat cascade ran"*"failed: check-document-cascade
 case "$(sh "$r/.agents/hooks/harness-checks.sh" --files)" in *"$r/.agents/hooks/check-locks.py"*) c7=ok ;; *) c7=no ;; esac
 
 # The anchor check fails an Antigravity gate copy with no runner beside it, and only that.
-r=$(anchor_repo anc-hc-norunner '- Owns: x'); mkdir -p "$r/.agents/hooks"; ( cd "$r" && git init -q -b main ) >/dev/null 2>&1
+fixture r anchor_repo anc-hc-norunner '- Owns: x'; mkdir -p "$r/.agents/hooks"; ( cd "$r" && git init -q -b main ) >/dev/null 2>&1
 cp "$ROOT/hooks/quality-gate.sh" "$r/.agents/hooks/"
 out=$(run_anchors "$r"); err=$(cat "$TMP/aerr" 2>/dev/null)
 case "$out:$err" in 1:*".agents/hooks/quality-gate.sh"*"harness-checks.sh"*) c8=ok ;; *) c8="no($out $err)" ;; esac
 cp "$ROOT/hooks/harness-checks.sh" "$r/.agents/hooks/"
 out=$(run_anchors "$r"); [ "$out" = 0 ] && c9=ok || c9="no($(cat "$TMP/aerr"))"
-r=$(anchor_repo anc-hc-none '- Owns: x'); out=$(run_anchors "$r"); [ "$out" = 0 ] && c10=ok || c10=no
+fixture r anchor_repo anc-hc-none '- Owns: x'; out=$(run_anchors "$r"); [ "$out" = 0 ] && c10=ok || c10=no
 
 [ "$c1$c2$c3$c4$c5$c6$c7$c8$c9$c10" = "okokokokokokokokokok" ] \
   && report "the runner skips only for remote Docs, reads either layout, and an old Antigravity gate copy fails the anchor check" ok \
@@ -16558,12 +16608,12 @@ case "$out" in *"- Run "*|*"- Re-run "*|*"- Update "*) c8="no($out)" ;; *) c8=ok
 #      line no longer names them, so an allow-list that covers only the line leaves a reviewer
 #      unable to re-run what the gate runs first; the dogfood reviewer names this repository's
 #      runner command, and every reviewer names the checks.
-r=$(allowlist_repo al-hc-control); out=$(run_allowlist "$r"); [ "$out" = 0 ] && c1=ok || c1="no($(cat "$TMP/alerr"))"
-r=$(allowlist_repo al-hc-norunner)
+fixture r allowlist_repo al-hc-control; out=$(run_allowlist "$r"); [ "$out" = 0 ] && c1=ok || c1="no($(cat "$TMP/alerr"))"
+fixture r allowlist_repo al-hc-norunner
 grep -v 'harness-checks.sh' "$r/.claude/agents/gate-sdd-reviewer.md" > "$r/g.md" && mv "$r/g.md" "$r/.claude/agents/gate-sdd-reviewer.md"
 out=$(run_allowlist "$r"); err=$(cat "$TMP/alerr")
 case "$out:$err" in 1:*"absent: sh hooks/harness-checks.sh"*) c2=ok ;; *) c2="no($out $err)" ;; esac
-r=$(allowlist_repo al-hc-noref)
+fixture r allowlist_repo al-hc-noref
 grep -v 'harness checks' "$r/reviewers/python-reviewer.md" > "$r/p.md" && mv "$r/p.md" "$r/reviewers/python-reviewer.md"
 out=$(run_allowlist "$r"); err=$(cat "$TMP/alerr")
 case "$out:$err" in 1:*"python-reviewer.md does not name the harness checks"*) c3=ok ;; *) c3="no($out $err)" ;; esac
@@ -16649,7 +16699,7 @@ fi
 
 # A branch that changes the copied file twice: the table built at its tip holds main's text and
 # the tip's, never the intermediate one, and the same table passes at a merge of the branch.
-p="$TMP/st-branch"; st_repo "$p"
+p="$TMP/st-branch"; fixture_at st_repo "$p"
 ( cd "$p" && git checkout -qb 9-feature ) >/dev/null 2>&1
 printf 'echo a2\n' > "$p/hooks/a.sh"; st_commit "$p" two
 printf 'echo a3\n' > "$p/hooks/a.sh"; st_commit "$p" three
@@ -17511,7 +17561,7 @@ pn_seen() { # which of this section's texts the last block holds, for a failure'
 #      host's (step 5). RED on main, whose block is the header aimed at the agent over the
 #      shell's text alone. RED-CAPABLE under "an assignment ends the reading", which makes the
 #      second row AC2's.
-r=$(t3_repo pn-bare "$pn_miss"); r2=$(t3_repo pn-assign "FOO=1 $pn_miss")
+fixture r t3_repo pn-bare "$pn_miss"; fixture r2 t3_repo pn-assign "FOO=1 $pn_miss"
 bad=""
 for row in "alone|$r|$pn_miss" "assignment|$r2|FOO=1 $pn_miss"; do
   tag=${row%%|*}; row=${row#*|}; rr=${row%%|*}; cmd=${row#*|}
@@ -17545,7 +17595,7 @@ done
 #      paragraph. RED-CAPABLE under "every 127 is AC1's", which swaps the header on all seven.
 pn_bin="$t3d/pn-bin"; mkdir -p "$pn_bin"
 printf '#!/usr/bin/env %s\n' "$pn_miss" > "$pn_bin/pn-envtool"; chmod +x "$pn_bin/pn-envtool"
-r=$(t3_repo pn-other true)
+fixture r t3_repo pn-other true
 printf '#!/bin/sh\n%s\n' "$pn_miss" > "$r/lint.sh"; chmod +x "$r/lint.sh"
 bad=""
 set -- "sh -c $pn_miss" pn-envtool ./lint.sh ./missing.sh "PATH=/x $pn_miss" ">o.flag $pn_miss" "a-b=c $pn_miss"
@@ -17576,8 +17626,8 @@ done
 #      127. The header is main's, since not every failure is AC1's; each 127 has its own line
 #      after its own output, and the block has one paragraph, AC1's, after the last failure.
 #      RED on main. RED-CAPABLE under "swap the header when any failure is AC1's".
-r=$(t3_repo pn-mixed1 "sh -c 'echo boom >&2; exit 1', $pn_miss")
-r2=$(t3_repo pn-mixed2 "$pn_miss, sh -c 'echo said; exit 127'")
+fixture r t3_repo pn-mixed1 "sh -c 'echo boom >&2; exit 1', $pn_miss"
+fixture r2 t3_repo pn-mixed2 "$pn_miss, sh -c 'echo said; exit 127'"
 bad=""
 for h in claude-code antigravity; do
   pn_run "$r" "$h"; bad="$bad$(pn_chan "exit-1+AC1/$h" "$h")"
@@ -17621,7 +17671,7 @@ done
 #      an exit 126, the status for a command that was found and could not be run. Green on main,
 #      where it is the block being held. RED-CAPABLE under "explain every non-zero status", and
 #      under "print the paragraph for every failed block".
-r=$(t3_repo pn-plain "sh -c 'echo boom >&2; exit 1', sh -c 'echo deny; exit 126'")
+fixture r t3_repo pn-plain "sh -c 'echo boom >&2; exit 1', sh -c 'echo deny; exit 126'"
 want="$PN_HEAD
 
 --- sh -c 'echo boom >&2; exit 1'
@@ -17643,7 +17693,7 @@ done
 #      the line straight under its `--- <command>`, with no blank line between. The whole block
 #      is compared, both outputs being the validators' own. RED on main. RED-CAPABLE under
 #      "append the line as it is", which glues it onto `x`, and under "always write the newline".
-r=$(t3_repo pn-glue "sh -c 'printf x; exit 127', sh -c 'exit 127'")
+fixture r t3_repo pn-glue "sh -c 'printf x; exit 127', sh -c 'exit 127'"
 bad=""
 for h in claude-code antigravity; do
   pn_run "$r" "$h"; bad="$bad$(pn_chan "$h" "$h")"
@@ -17668,7 +17718,7 @@ done
 #      `progress` holds `127 3 bare` and then `fail 3`, as the timeout block reads them; and the
 #      next turn end runs the validators again and blocks again. RED on main, which has neither
 #      the line nor the `127` record. RED-CAPABLE under "a 127 does not count as a failure".
-r=$(t3_repo pn-ac4 "sh -c 'echo x >> ran.log'" '- Source globs: *.txt'); mkdir -p "$t3d/pn-tmp"
+fixture r t3_repo pn-ac4 "sh -c 'echo x >> ran.log'" '- Source globs: *.txt'; mkdir -p "$t3d/pn-tmp"
 o1=$(t3_qg "$r"); [ -s "$r/.git/gate-sdd/quality-pass" ] && rec1=yes || rec1=no
 printf -- '- Validators: %s\n- Source globs: *.txt\n' "sh -c 'echo x >> ran.log', $pn_miss, cat \"\$TMPDIR\"/gate-sdd-run.*/progress > progress.flag" > "$r/.steering/tech.md"
 o2=$( TMPDIR="$t3d/pn-tmp"; export TMPDIR; t3_qg "$r" ); err2=$(cat "$t3d/err"); n2=$(qgp_runs "$r")
@@ -17748,7 +17798,7 @@ pn_tb() { # pn_tb <name> — a timed run's block, read as pn_run leaves one, and
 }
 pn_jobs=""
 pn_go() { # pn_go <name> <harness> <validators> [<PATH>] — a fixture at a budget of 3 s, holding say.sh, and its gate started in the background
-  _pg=$(t3_repo "$1" "$3" '- Validator budget: 3')
+  fixture _pg t3_repo "$1" "$3" '- Validator budget: 3'
   printf '#!/bin/sh\necho "%s"\nexit 1\n' "$PN_BARE" > "$_pg/say.sh"; chmod +x "$_pg/say.sh"
   ( GATE_SDD_HARNESS=$2; PATH=${4-$PATH}; export GATE_SDD_HARNESS PATH; t3_run "$1" "$_pg" hooks/quality-gate.sh ) & pn_jobs="$pn_jobs $!"
 }
@@ -17923,12 +17973,12 @@ done
 #      under skills/<name>/, failing closed on missing/unclosed frontmatter, invalid UTF-8,
 #      missing SKILL.md, empty/unreadable skills/, or over-cap bodies.
 bad=""
-r=$(manifest_repo mf-363-control)
+fixture r manifest_repo mf-363-control
 out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(cat "$TMP/mferr")] "
 
 # Exact 24,000 UTF-8 bytes (8,000 × 3-byte em-dashes, plus leading/trailing whitespace so raw > 24,000
 # while stripped UTF-8 == 24,000) MUST pass; adding 1 ASCII byte (24,001 UTF-8 bytes) MUST fail.
-r=$(manifest_repo mf-363-exact)
+fixture r manifest_repo mf-363-exact
 python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -17936,7 +17986,7 @@ p.write_bytes(b"---\nname: worklog\ndescription: test\n---\n\n  " + ("\u2014" * 
 PYEOF
 out=$(run_manifest "$r"); [ "$out" = "0" ] || bad="$bad[exact-24000=$out: $(cat "$TMP/mferr")] "
 
-r=$(manifest_repo mf-363-over)
+fixture r manifest_repo mf-363-over
 python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -17947,14 +17997,14 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$err" in *"skills/worklog/SKILL.md"*24001*24000*) ;; *) bad="$bad[over-msg=$err] " ;; esac
 
 # Missing/unclosed frontmatter fails closed.
-r=$(manifest_repo mf-363-nofm)
+fixture r manifest_repo mf-363-nofm
 printf '# no frontmatter\n' > "$r/skills/worklog/SKILL.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] || bad="$bad[nofm=$out] "
 case "$err" in *"skills/worklog/SKILL.md"*) ;; *) bad="$bad[nofm-msg=$err] " ;; esac
 
 # Invalid UTF-8 in SKILL.md body fails closed.
-r=$(manifest_repo mf-363-badutf8)
+fixture r manifest_repo mf-363-badutf8
 python3 - "$r/skills/worklog/SKILL.md" <<'PYEOF'
 import pathlib, sys
 pathlib.Path(sys.argv[1]).write_bytes(b"---\nname: worklog\ndescription: test\n---\n\xff\xfe\n")
@@ -17964,13 +18014,13 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$err" in *"skills/worklog/SKILL.md"*) ;; *) bad="$bad[badutf8-msg=$err] " ;; esac
 
 # Empty skills/ fails closed.
-r=$(manifest_repo mf-363-empty)
+fixture r manifest_repo mf-363-empty
 rm -rf "$r/skills"/*
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 [ "$out" = "1" ] || bad="$bad[empty-skills=$out] "
 
 # Missing SKILL.md in a skill subdirectory (e.g. misspelled skill.md) fails closed.
-r=$(manifest_repo mf-363-misspelled)
+fixture r manifest_repo mf-363-misspelled
 mkdir -p "$r/skills/bogus"
 printf -- '---\nname: bogus\ndescription: test\n---\nbody\n' > "$r/skills/bogus/skill.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
@@ -17978,7 +18028,7 @@ out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
 case "$err" in *"skills/bogus"*) ;; *) bad="$bad[missing-skill-md-msg=$err] " ;; esac
 
 # Non-SKILL.md reference file carrying YAML frontmatter fails closed.
-r=$(manifest_repo mf-363-reffm)
+fixture r manifest_repo mf-363-reffm
 mkdir -p "$r/skills/init/references"
 printf -- '---\nname: bad-ref\n---\nbody\n' > "$r/skills/init/references/bad.md"
 out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
@@ -17987,7 +18037,7 @@ case "$err" in *"skills/init/references/bad.md"*) ;; *) bad="$bad[ref-fm-msg=$er
 
 # Unreadable skills/ directory fails closed (non-root only).
 if [ "$(id -u)" -ne 0 ]; then
-  r=$(manifest_repo mf-363-unreadable)
+  fixture r manifest_repo mf-363-unreadable
   chmod 000 "$r/skills"
   out=$(run_manifest "$r"); err=$(cat "$TMP/mferr")
   chmod 755 "$r/skills"
@@ -18002,18 +18052,18 @@ fi
 #      linked via a Markdown link from its owning skills/<name>/SKILL.md, rejecting bare prose
 #      mentions, `..` traversals, URLs, and unreadable or invalid-UTF-8 files.
 bad=""
-r=$(contracts_repo contracts-363-control)
+fixture r contracts_repo contracts-363-control
 out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[control=$out: $(cat "$TMP/cerr")] "
 
 # Unlinked reference file under skills/init/references/ fails closed.
-r=$(contracts_repo contracts-363-unlinked-init)
+fixture r contracts_repo contracts-363-unlinked-init
 printf '# Orphan\n\nNever linked.\n' > "$r/skills/init/references/orphan.md"
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 [ "$out" = "1" ] || bad="$bad[unlinked-init=$out] "
 case "$err" in *"skills/init/references/orphan.md"*) ;; *) bad="$bad[unlinked-init-msg=$err] " ;; esac
 
 # Unlinked skills/spec/templates.md fails closed (covers sibling reference files too).
-r=$(contracts_repo contracts-363-unlinked-spec)
+fixture r contracts_repo contracts-363-unlinked-spec
 python3 - "$r/skills/spec/SKILL.md" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -18024,7 +18074,7 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *"skills/spec/templates.md"*) ;; *) bad="$bad[unlinked-spec-msg=$err] " ;; esac
 
 # Bare prose mention without a Markdown link fails closed.
-r=$(contracts_repo contracts-363-bare)
+fixture r contracts_repo contracts-363-bare
 printf '# Bare\n' > "$r/skills/init/references/bare.md"
 printf '\nSee references/bare.md for details.\n' >> "$r/skills/init/SKILL.md"
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
@@ -18032,7 +18082,7 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *"skills/init/references/bare.md"*) ;; *) bad="$bad[bare-msg=$err] " ;; esac
 
 # `..` traversal or external URL link does not satisfy the relative reference link check.
-r=$(contracts_repo contracts-363-traversal)
+fixture r contracts_repo contracts-363-traversal
 printf '# Trav\n' > "$r/skills/init/references/trav.md"
 printf '\nSee [trav](../init/references/trav.md) and [url](https://example.com/references/trav.md).\n' >> "$r/skills/init/SKILL.md"
 out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
@@ -18040,13 +18090,13 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *"skills/init/references/trav.md"*) ;; *) bad="$bad[traversal-msg=$err] " ;; esac
 
 # Valid relative Markdown link (with optional #fragment and title) passes.
-r=$(contracts_repo contracts-363-valid-link)
+fixture r contracts_repo contracts-363-valid-link
 printf '# Valid\n' > "$r/skills/init/references/valid.md"
 printf '\nSee [valid](./references/valid.md#top "Valid Ref").\n' >> "$r/skills/init/SKILL.md"
 out=$(run_contracts "$r"); [ "$out" = "0" ] || bad="$bad[valid-link=$out: $(cat "$TMP/cerr")] "
 
 # Moved init needle mutation in verification.md fails closed.
-r=$(contracts_repo contracts-363-moved-needle)
+fixture r contracts_repo contracts-363-moved-needle
 python3 - "$r/skills/init/references/verification.md" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -18057,7 +18107,7 @@ out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
 case "$err" in *"skills/init/references/verification.md"*) ;; *) bad="$bad[moved-needle-msg=$err] " ;; esac
 
 # Invalid UTF-8 in owning SKILL.md fails closed cleanly (no traceback).
-r=$(contracts_repo contracts-363-badutf8)
+fixture r contracts_repo contracts-363-badutf8
 python3 - "$r/skills/init/SKILL.md" <<'PYEOF'
 import pathlib, sys
 pathlib.Path(sys.argv[1]).write_bytes(b"\xff\xfe\n")
@@ -18068,7 +18118,7 @@ case "$err" in *Traceback*) bad="$bad[badutf8-tb=$err] " ;; esac
 
 # Unreadable skills/init/references/ directory fails closed (non-root only).
 if [ "$(id -u)" -ne 0 ]; then
-  r=$(contracts_repo contracts-363-unreadable)
+  fixture r contracts_repo contracts-363-unreadable
   chmod 000 "$r/skills/init/references"
   out=$(run_contracts "$r"); err=$(cat "$TMP/cerr")
   chmod 755 "$r/skills/init/references"
@@ -18079,6 +18129,332 @@ fi
 [ -z "$bad" ] && report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" ok \
   || report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" no "$bad"
 
+# --- a case gets its fixture, or the suite stops (#381) ---------------------------
+#
+# This section is last: it calls every builder, and a builder is defined in the section that uses it.
+
+# The builders: the functions that make a fixture and say where. `path` prints the directory it
+# made; `at` is told the directory. Each row is that, whether the builder runs git, the builder,
+# and arguments it builds with. The case under AC6 fails on a builder with no row here.
+fixture_builders() { cat <<'FIXTURE_BUILDERS'
+path git make_repo fxb-make_repo 0
+path git agy_digest_repo fxb-agy_digest_repo
+path - allowlist_repo fxb-allowlist_repo
+path - anchor_repo fxb-anchor_repo '- Owns: x'
+path git antigravity_repo fxb-antigravity_repo 1
+path git bs_repo fxb-bs_repo
+path - bt_repo fxb-bt_repo
+path git cascade_repo fxb-cascade_repo bootstrap
+path git contract_repo fxb-contract_repo
+path - contracts_repo fxb-contracts_repo
+path - cpath_repo fxb-cpath_repo
+path - docset_repo fxb-docset_repo full
+path git fences_repo fxb-fences_repo
+path git ghg_reg_repo fxb-ghg_reg_repo
+path git hf_repo fxb-hf_repo
+path git hook_repo fxb-hook_repo
+path git leak_repo fxb-leak_repo
+path git lock_repo fxb-lock_repo
+path - manifest_repo fxb-manifest_repo
+path git pg_repo fxb-pg_repo
+path git qg_repo fxb-qg_repo
+path git qgp_repo fxb-qgp_repo
+path - readme_repo fxb-readme_repo
+path - receipt_repo fxb-receipt_repo
+path git shaped_repo fxb-shaped_repo '## 3. Tasks'
+path - specs_repo fxb-specs_repo
+path git t3_repo fxb-t3_repo true
+path git t4_repo fxb-t4_repo
+path - templates_repo fxb-templates_repo
+path git uw_repo fxb-uw_repo 0
+path git vbump_repo fxb-vbump_repo
+path git whole_spec_repo fxb-whole_spec_repo '# Spec: feature'
+path git anc_git fxb-anc_git
+path - init_tree fxb-init_tree bootstrap
+path - install_reviewers fxb-install_reviewers .claude/agents
+path - docset_repo_tpl fxb-docset_repo_tpl
+path - ghg_fake fxb-ghg_fake 'x = 1'
+path - ghg_checkout fxb-ghg_checkout
+path - adopted_tree fxb-adopted_tree
+path - nomode_tree fxb-nomode_tree
+path - mutate_agy_template fxb-mutate_agy_template 'pass'
+path - lib_elsewhere fxb-lib_elsewhere
+path - lk_shim fxb-lk_shim 'exit 1'
+path - lk_unwritable fxb-lk_unwritable names
+path - lk_git fxb-lk_git log
+at git sib_docs_repo "$TMP/fxb-sib_docs_repo"
+at git st_repo "$TMP/fxb-st_repo"
+FIXTURE_BUILDERS
+}
+
+# fixture_lint <file>... — prints every builder call that goes round `fixture`, every builder with no
+# row in fixture_builders, every row these files do not define or never ask `fixture` for, and every
+# list of commands in a row's builder in which errexit does not see a failed step. Nothing printed
+# is a pass. Comment lines and heredoc bodies are not commands, and quoted text is not operators.
+#   A builder with no row is a function named *_repo, or one that makes a directory or asks `fixture`
+#   for one and whose last command prints $TMP/… or a variable it set to that. The fx_* doubles of
+#   this section's cases are not read for that.
+#   A list errexit sees into is `[ … ] && x` or `[ … ] || x` from the start of a line, a closing
+#   `|| true`, and a `( … )` list that holds no loop, `if`, `case` or brace group.
+fixture_lint() {
+  awk -v names="$(fixture_builders | awk '{ printf "%s ", $3 }')" -v q="'" '
+    function bare(s,   o, i, c) {  # s without its quoted text and its comment; qst carries a quote over lines
+      o = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (qst == q) { if (c == q) qst = ""; continue }
+        if (c == "\\") { i++; continue }
+        if (qst == "\"") { if (c == "\"") qst = ""; continue }
+        if (c == q || c == "\"") { qst = c; continue }
+        if (c == "#" && (o == "" || substr(o, length(o)) ~ /[ \t;]/)) break
+        o = o c
+      }
+      return o
+    }
+    function prints_path(s,   w) {  # the last command prints $TMP/… or a variable set to that
+      if (!match(s, pr)) return 0
+      w = substr(s, RSTART, RLENGTH); sub(/^[^"]*"[$][{]?/, "", w); sub(/[^A-Za-z_0-9].*$/, "", w)
+      return (w == "TMP" || (w in pv))
+    }
+    BEGIN {
+      n = split(names, N, " "); alt = N[1]; row[N[1]] = 1
+      for (i = 2; i <= n; i++) { alt = alt "|" N[i]; row[N[i]] = 1 }
+      guard = "fixture(_at| [A-Za-z_][A-Za-z_0-9]*) (" alt ")([ \t;)]|$)"
+      call = "([$][(][ \t]*|^[ \t]*|;[ \t]*|then[ \t]+|else[ \t]+|do[ \t]+|&&[ \t]*|[|][|][ \t]*|[{][ \t]+)(" alt ")([ \t;)]|$)"
+      heredoc = "<<-?[ \t]*[" q "\"]?[A-Za-z_][A-Za-z_0-9]*"
+      pr = "(echo|printf " q "%s(\\\\n)?" q ")[ \t]+\"[$][^\" \t]*\"[ \t]*$"
+      cur = ""
+    }
+    tag != "" { t = $0; sub(/^\t+/, "", t); if (t == tag) tag = ""; next }
+    /^[ \t]*#/ { next }
+    {
+      line = $0; body = $0; ondef = 0
+      if (match(line, heredoc)) { tag = substr(line, RSTART, RLENGTH); sub("^<<-?[ \t]*[" q "\"]?", "", tag) }
+      if (match(line, /^[A-Za-z_][A-Za-z_0-9]*\(\)/)) {
+        d = substr(line, 1, RLENGTH - 2); defined[d] = 1
+        if (d ~ /_repo$/ && !(d in row)) print FILENAME ":" FNR ": " d " is a builder by its name and has no row in fixture_builders"
+        cur = d; at = FNR; mk = 0; grp = 0; last = ""; qst = ""; split("", pv); ondef = 1
+        body = substr(line, RLENGTH + 1); sub(/^[ \t]*[{]/, "", body)
+      }
+      while (match(line, guard)) {
+        m = substr(line, RSTART, RLENGTH); sub(/[ \t;)]$/, "", m); k = split(m, P, " "); asked[P[k]] = 1
+        if (cur != "") { mk = 1; if (k == 3) pv[P[2]] = 1 }
+        line = substr(line, 1, RSTART - 1) "@" substr(line, RSTART + RLENGTH)
+      }
+      if (match(line, call)) print FILENAME ":" FNR ": a builder is called outside fixture: " $0
+      if (cur == "") next
+      ends = ($0 == "}")
+      if (!ends) {
+        b = bare(body)
+        if (ondef && b ~ /[}][ \t]*$/) { ends = 1; sub(/[ \t]*;?[ \t]*[}][ \t]*$/, "", b); sub(/[ \t]*;?[ \t]*[}][ \t]*(#.*)?$/, "", body) }
+        t = body
+        while (match(t, /[A-Za-z_][A-Za-z_0-9]*="?[$]TMP\//)) { v = substr(t, RSTART, RLENGTH); sub(/=.*$/, "", v); pv[v] = 1; t = substr(t, RSTART + RLENGTH) }
+        if (b ~ /(^|[ \t;&|(])(mkdir|git init)[ \t]/) mk = 1
+        sub(/^[ \t]+/, "", b); sub(/[ \t]+$/, "", b)
+        if (cur in row) {
+          if (!grp && substr(b, 1, 1) == "(") grp = 1
+          if (grp) {
+            if (b ~ /(^|[ \t;&|(])(for|while|until|if|case)[ \t]/ || b ~ /[{][ \t]/) print FILENAME ":" FNR ": " cur " holds a loop, a branch or a group inside a ( ) list, where errexit does not see a failed step: " $0
+            if (b ~ /[)][ \t]*([0-9]*>[^ \t]*[ \t]*)*$/) grp = 0
+          } else {
+            t = b; k = gsub(/&&|[|][|]/, "", t)
+            if (k > 1 || (k == 1 && substr(b, 1, 2) != "[ " && b !~ /[|][|] true$/)) print FILENAME ":" FNR ": " cur " chains commands outside a ( ) list, where errexit does not see a failed step: " $0
+          }
+        }
+        if (b != "") last = body
+      }
+      if (ends) {
+        if (!(cur in row) && cur !~ /^fx_/ && mk && prints_path(last)) print FILENAME ":" at ": " cur " makes a directory and prints where, and has no row in fixture_builders"
+        cur = ""
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (!(N[i] in defined)) print "fixture_builders names " N[i] ", which these files do not define"
+        if (!(N[i] in asked)) print "fixture_builders names " N[i] ", which these files never ask fixture for"
+      }
+    }' "$@"
+}
+
+# fx_try <tag> <commands> — the commands in a subshell of the suite, with a stop mark of its own so
+# that a stop there is not this run's. Prints the status, and +on when a command after them still
+# ran; stdout is in $TMP/fx-<tag>.out and stderr in $TMP/fx-<tag>.err.
+fx_try() {
+  rm -f "$TMP/fx-$1.stop" "$TMP/fx-$1.on"
+  ( FIXTURE_STOP="$TMP/fx-$1.stop"; eval "$2"; echo on > "$TMP/fx-$1.on" ) >"$TMP/fx-$1.out" 2>"$TMP/fx-$1.err"
+  _fxt=$?
+  if [ -e "$TMP/fx-$1.on" ]; then echo "$_fxt+on"; else echo "$_fxt"; fi
+}
+# fx_said <tag> <builder> <reason, a grep pattern> — "1" when the stop's line was printed once, for
+# that builder and that reason, and no other stop's line with it.
+fx_said() {
+  [ "$(grep -c '^test-gates: fixture builder ' "$TMP/fx-$1.err")" = 1 ] || { echo "lines: $(cat "$TMP/fx-$1.err")"; return 0; }
+  grep -c "^test-gates: fixture builder $2 failed: $3" "$TMP/fx-$1.err"
+}
+
+# 483. #381 AC1 — a builder that is not defined when a case asks for it stops the shell that asked,
+#      before its next command, with one line naming the builder; and when that shell is a `$(…)`
+#      of the suite, the suite stops before it reports another result or asks for another fixture.
+fx_good() { mkdir -p "$TMP/fx-good"; echo "$TMP/fx-good"; }
+bad=""
+out=$(fx_try 483a 'fixture fx_r fx_absent x')
+[ "$out" = 1 ] || bad="$bad[asked-in-the-shell=$out] "
+[ "$(fx_said 483a fx_absent 'status 127')" = 1 ] || bad="$bad[line=$(cat "$TMP/fx-483a.err")] "
+[ -s "$TMP/fx-483a.stop" ] || bad="$bad[no-mark] "
+out=$(fx_try 483b 'fx_x=$(fixture fx_r fx_absent x; echo "$fx_r"); echo after; report fx-483-must-not-print ok')
+[ "$out" = 1 ] || bad="$bad[asked-in-a-substitution=$out] "
+[ "$(cat "$TMP/fx-483b.out")" = after ] || bad="$bad[reported-after-a-stop=$(cat "$TMP/fx-483b.out")] "
+[ "$(fx_said 483b fx_absent 'status 127')" = 1 ] || bad="$bad[substitution-line=$(cat "$TMP/fx-483b.err")] "
+out=$(fx_try 483c 'fx_x=$(fixture fx_r fx_absent x; echo "$fx_r"); fixture fx_r fx_good; echo "$fx_r"')
+[ "$out" = 1 ] || bad="$bad[asked-again-after-a-stop=$out] "
+[ ! -s "$TMP/fx-483c.out" ] || bad="$bad[built-after-a-stop=$(cat "$TMP/fx-483c.out")] "
+[ -z "$bad" ] && report "fixture: a builder that is not defined stops the suite, and names it" ok \
+  || report "fixture: a builder that is not defined stops the suite, and names it" no "$bad"
+
+# 484. #381 AC2, AC4 — a builder that ends non-zero stops the suite: by its own status, by an unbound
+#      variable under `set -u`, by a step that fails in the middle of its setup, and from inside
+#      another builder, where the line is printed once.
+fx_ends_3() { mkdir -p "$TMP/fx-484"; echo "$TMP/fx-484"; return 3; }
+fx_unbound() { echo "$TMP/fx-484$fx_never_set_381"; }
+fx_outer() { fixture fxo_in fx_ends_3; echo "$fxo_in"; }
+fx_half() { mkdir -p "$TMP/fx-484-half"; false; echo "$TMP/fx-484-half"; }
+bad=""
+out=$(fx_try 484a 'fixture fx_r fx_ends_3')
+[ "$out" = 1 ] || bad="$bad[status=$out] "
+[ "$(fx_said 484a fx_ends_3 'status 3')" = 1 ] || bad="$bad[status-line=$(cat "$TMP/fx-484a.err")] "
+out=$(fx_try 484b 'fixture fx_r fx_unbound')
+[ "$out" = 1 ] || bad="$bad[unbound=$out] "
+[ "$(grep -c '^test-gates: fixture builder fx_unbound failed: status [1-9]' "$TMP/fx-484b.err")" = 1 ] || bad="$bad[unbound-line=$(cat "$TMP/fx-484b.err")] "
+out=$(fx_try 484d 'fixture fx_r fx_half')
+[ "$out" = 1 ] || bad="$bad[half-built=$out] "
+[ "$(fx_said 484d fx_half 'status 1')" = 1 ] || bad="$bad[half-built-line=$(cat "$TMP/fx-484d.err")] "
+out=$(fx_try 484c 'fixture fx_r fx_outer')
+[ "$out" = 1 ] || bad="$bad[nested=$out] "
+[ "$(fx_said 484c fx_ends_3 'status 3')" = 1 ] || bad="$bad[nested-line=$(cat "$TMP/fx-484c.err")] "
+[ -z "$bad" ] && report "fixture: a builder that ends non-zero stops the suite, once, from any depth" ok \
+  || report "fixture: a builder that ends non-zero stops the suite, once, from any depth" no "$bad"
+
+# 485. #381 AC3 — a builder that ends 0 without an existing directory under $TMP to show stops the
+#      suite; one that has a directory is assigned and the case carries on. The same for a builder
+#      that is told where to build, which also stops on a step that fails in the middle of its setup
+#      (AC4), and for a name `fixture` cannot assign to.
+fx_says_nothing() { :; }
+fx_says_root() { echo "$ROOT"; }
+fx_says_missing() { echo "$TMP/fx-485-never-made"; }
+fx_says_file() { echo x > "$TMP/fx-485-file"; echo "$TMP/fx-485-file"; }
+fx_at_fails() { return 4; }
+fx_at_idle() { :; }
+fx_at_good() { mkdir -p "$1"; }
+fx_at_half() { mkdir -p "$1"; false; echo late > "$1/late"; }
+bad=""
+for fx_b in fx_says_nothing fx_says_root; do
+  out=$(fx_try 485a "fixture fx_r $fx_b")
+  [ "$out" = 1 ] || bad="$bad[$fx_b=$out] "
+  [ "$(fx_said 485a "$fx_b" 'it gave back .*, which is not under')" = 1 ] || bad="$bad[$fx_b-line=$(cat "$TMP/fx-485a.err")] "
+done
+for fx_b in fx_says_missing fx_says_file; do
+  out=$(fx_try 485b "fixture fx_r $fx_b")
+  [ "$out" = 1 ] || bad="$bad[$fx_b=$out] "
+  [ "$(fx_said 485b "$fx_b" 'it gave back .*, which is not a directory')" = 1 ] || bad="$bad[$fx_b-line=$(cat "$TMP/fx-485b.err")] "
+done
+out=$(fx_try 485c 'fixture fx_r fx_good; echo "$fx_r"')
+[ "$out" = "0+on" ] || bad="$bad[good=$out] "
+[ "$(cat "$TMP/fx-485c.out")" = "$TMP/fx-good" ] || bad="$bad[good-assigned=$(cat "$TMP/fx-485c.out")] "
+[ ! -s "$TMP/fx-485c.err" ] || bad="$bad[good-said=$(cat "$TMP/fx-485c.err")] "
+out=$(fx_try 485d 'fixture "fx r" fx_good')
+[ "$out" = 1 ] || bad="$bad[bad-name=$out] "
+[ "$(fx_said 485d fx_good '.fx r. is not a variable name')" = 1 ] || bad="$bad[bad-name-line=$(cat "$TMP/fx-485d.err")] "
+out=$(fx_try 485e 'fixture_at fx_at_fails "$TMP/fx-485-at-fails"')
+[ "$out" = 1 ] || bad="$bad[at-fails=$out] "
+[ "$(fx_said 485e fx_at_fails 'status 4')" = 1 ] || bad="$bad[at-fails-line=$(cat "$TMP/fx-485e.err")] "
+out=$(fx_try 485f 'fixture_at fx_at_idle "$TMP/fx-485-at-idle"')
+[ "$out" = 1 ] || bad="$bad[at-idle=$out] "
+[ "$(fx_said 485f fx_at_idle 'it left .*, which is not a directory')" = 1 ] || bad="$bad[at-idle-line=$(cat "$TMP/fx-485f.err")] "
+out=$(fx_try 485g 'fixture_at fx_at_good "$ROOT/fx-485-outside"')
+[ "$out" = 1 ] || bad="$bad[at-outside=$out] "
+[ ! -e "$ROOT/fx-485-outside" ] || { bad="$bad[at-outside-built] "; rmdir "$ROOT/fx-485-outside"; }
+out=$(fx_try 485i 'fixture_at fx_at_half "$TMP/fx-485-at-half"')
+[ "$out" = 1 ] || bad="$bad[at-half-built=$out] "
+[ "$(fx_said 485i fx_at_half 'status 1')" = 1 ] || bad="$bad[at-half-built-line=$(cat "$TMP/fx-485i.err")] "
+out=$(fx_try 485h 'fixture_at fx_at_good "$TMP/fx-485-at-good"')
+[ "$out" = "0+on" ] || bad="$bad[at-good=$out] "
+[ -z "$bad" ] && report "fixture: a case gets an existing directory under \$TMP, or the suite stops" ok \
+  || report "fixture: a case gets an existing directory under \$TMP, or the suite stops" no "$bad"
+
+# 486. #381 AC6 — no builder is called outside `fixture` in the suite's own text, none is without a
+#      row, and none holds a list errexit does not see into; and the check that says so finds each
+#      such call, builder and list, passes the forms beside them, and fails a text with no builder.
+bad=""
+out=$( IFS='
+'; set -f; fixture_lint $SUITE_FILES )
+[ -z "$out" ] || bad="$bad[the-suite: $out] "
+fx_o='$''('; fx_h='<''<'   # spelled apart, so that this case's own text holds neither a call nor a heredoc
+printf '%s\n' "r=${fx_o}make_repo a 0)" '  uw_repo b' 'new_kind_repo() { :; }' 'fixture r make_repo c 0' \
+  "# r=${fx_o}make_repo d 0)" "cat ${fx_h}EOF" "r=${fx_o}make_repo e 0)" 'EOF' "if x; then r=${fx_o}leak_repo f); fi" > "$TMP/fx-486.sh"
+# Lines 10 to 21, a row's builder and its lists; 22 to 32, functions with no row.
+printf '%s\n' 'uw_repo() {' '  r="$TMP/$1"; mkdir -p "$r/a" && cp x "$r/a/"' '  [ -n "$2" ] && echo y >> "$r/f"' \
+  '  ( cd "$r" && git init -q -b main ) >/dev/null 2>&1' '  ( cd "$r" && for f in a b; do cp "$f" x; done )' \
+  '  mkdir -p "$r/b" 2>/dev/null || true' '  echo "a && b" > "$r/g"  # a note, not a list: a && b' \
+  '  echo "say \"a && b\" twice" > "$r/h"' '  printf "%s\n" "one line' '  && another" > "$r/i"' '  echo "$r"' '}' \
+  'other_kind() {' '  d="$TMP/o-$1"; mkdir -p "$d"' "  printf '%s' \"\$d\"" '}' \
+  'says_status() { mkdir -p "$TMP/s"; out=0; echo "$out"; }' 'one_line_kind() { mkdir -p "$TMP/k"; echo "$TMP/k"; }' \
+  'fx_double() { mkdir -p "$TMP/x"; echo "$TMP/x"; }' 'asks_kind() {' '  fixture ak make_repo g 0' '  echo "$ak"' '}' >> "$TMP/fx-486.sh"
+out=$(fixture_lint "$TMP/fx-486.sh")
+for fx_n in '1: ' '2: ' '3: ' '9: ' '11: uw_repo chains' '14: uw_repo holds a loop' '22: other_kind makes a directory' \
+    '27: one_line_kind makes a directory' '29: asks_kind makes a directory'; do
+  case "$out" in *"fx-486.sh:$fx_n"*) ;; *) bad="$bad[line-$fx_n-not-found] " ;; esac
+done
+for fx_n in 4 5 7 10 12 13 15 16 17 18 19 20 21 23 24 25 26 28 30 31 32; do
+  case "$out" in *"fx-486.sh:$fx_n: "*) bad="$bad[line-$fx_n-found] " ;; esac
+done
+case "$out" in *"names make_repo, which these files do not define"*) ;; *) bad="$bad[undefined-row-not-found] " ;; esac
+case "$out" in *"names uw_repo, which these files never ask fixture for"*) ;; *) bad="$bad[unasked-row-not-found] " ;; esac
+case "$out" in *"names make_repo, which these files never ask fixture for"*) bad="$bad[asked-row-found] " ;; esac
+[ -z "$bad" ] && report "fixture: no builder is called outside it, and the check that says so can fail" ok \
+  || report "fixture: no builder is called outside it, and the check that says so can fail" no "$bad"
+
+# 487. #381 AC4 — every builder ends non-zero when a step of its setup fails, so the suite stops:
+#      under a $TMP nothing can be created in, and, for each that runs git, under a git that fails.
+#      Each row also builds when nothing is wrong, and a row that says it runs no git builds under
+#      the failing one. The line names the builder that failed, which for a builder made of another
+#      is the inner one.
+mkdir -p "$TMP/fx-487-bin"; printf '#!/bin/sh\nexit 1\n' > "$TMP/fx-487-bin/git"; chmod +x "$TMP/fx-487-bin/git"
+echo x > "$TMP/fx-487-file"
+fixture_builders > "$TMP/fx-487-rows"
+bad=""; fx_rows=0
+while IFS= read -r fx_row <&3; do
+  fx_rows=$((fx_rows + 1))
+  fx_kind=${fx_row%% *}; fx_row=${fx_row#* }; fx_git=${fx_row%% *}; fx_row=${fx_row#* }; fx_b=${fx_row%% *}
+  if [ "$fx_kind" = at ]; then fx_ask="fixture_at $fx_row"; else fx_ask="fixture fx_r $fx_row"; fi
+  out=$(fx_try 487 "$fx_ask")
+  [ "$out" = "0+on" ] || bad="$bad[$fx_b-builds=$out: $(tail -n 2 "$TMP/fx-487.err")] "
+  out=$(fx_try 487 "TMP=\"\$TMP/fx-487-file/x\"; $fx_ask")
+  [ "$out" = 1 ] || bad="$bad[$fx_b-no-tmp=$out] "
+  [ "$(fx_said 487 '[a-z_0-9]*' 'status [1-9]')" = 1 ] || bad="$bad[$fx_b-no-tmp-line=$(grep '^test-gates: ' "$TMP/fx-487.err")] "
+  fx_ask=$(printf '%s\n' "$fx_ask" | sed 's/fxb-/fxg-/')
+  out=$(fx_try 487 "PATH=\"\$TMP/fx-487-bin:\$PATH\"; $fx_ask")
+  if [ "$fx_git" = git ]; then
+    [ "$out" = 1 ] || bad="$bad[$fx_b-no-git=$out] "
+    [ "$(fx_said 487 '[a-z_0-9]*' 'status [1-9]')" = 1 ] || bad="$bad[$fx_b-no-git-line=$(grep '^test-gates: ' "$TMP/fx-487.err")] "
+  else
+    [ "$out" = "0+on" ] || bad="$bad[$fx_b-runs-git-after-all=$out] "
+  fi
+done 3< "$TMP/fx-487-rows"
+[ "$fx_rows" -gt 0 ] || bad="$bad[no-rows] "
+[ -z "$bad" ] && report "fixture: every builder ends non-zero when a step of its setup fails" ok \
+  || report "fixture: every builder ends non-zero when a step of its setup fails" no "$bad"
+
+# 488. #381 AC5 — the suite stands in a directory of its own under $TMP, and is still there after
+#      the last case, so a command given an empty path runs there and not in the checkout.
+bad=""
+[ "$(pwd)" = "$TMP/.suite-cwd" ] || bad="$bad[stands-in=$(pwd)] "
+fx_e=""
+[ "$(cd "$fx_e" && pwd)" = "$TMP/.suite-cwd" ] || bad="$bad[an-empty-path-is=$(cd "$fx_e" && pwd)] "
+[ "$(cd "$fx_e" && git rev-parse --show-toplevel 2>/dev/null)" != "$ROOT" ] || bad="$bad[an-empty-path-is-the-checkout] "
+[ -z "$bad" ] && report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" ok \
+  || report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" no "$bad"
+
+fixture_stopped
 printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ] || exit 1
 
