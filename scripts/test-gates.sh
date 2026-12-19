@@ -39,8 +39,12 @@ unset GATE_SDD_HOOKS GATE_SDD_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT CLAUDE_ENV_FILE CLA
 # The quality gate shows the last twenty lines of a failing validator, so those lines say which
 # cases failed. Every failed case is kept as one line, its detail on that line and cut at 200
 # bytes, and `suite_finish` prints them again directly above the count, 18 at most.
+# A run that ends before its count says so: `suite_exit`, the EXIT trap, prints 10 of them at most
+# above one ABORTED line, and ends non-zero whatever status the shell was leaving with. Whether the
+# count was printed is a flag, because `$?` is 0 in the trap after `exit 0` and after the file's
+# last line alike.
 pass=0; fail=0; skipped=0
-suite_last=""; suite_fails=""
+suite_last=""; suite_fails=""; suite_counted=""; suite_sig=""
 suite_fold() { # suite_fold <text> <bytes> — on one line, cut at that many bytes, a character the cut opened dropped whole
   printf '%s' "$1" | LC_ALL=C tr '\n\r\t' '   ' | LC_ALL=C awk -v n="$2" '{
     s = $0
@@ -62,8 +66,21 @@ suite_list() { # suite_list <lines> — the failed cases again, on stderr: all o
     printf '  … and %d more failed, each on a FAIL line where it ran\n' "$((fail - $1 + 1))" >&2
   fi
 }
+suite_exit() { # suite_exit <status> — the EXIT trap
+  trap '' HUP INT TERM
+  if [ -z "$suite_counted" ]; then
+    printf '\n'; suite_list 10
+    if [ -n "$suite_sig" ]; then _se_how="by $suite_sig"; else _se_how="with status $1"; fi
+    if [ -n "$suite_last" ]; then _se_last="last case reported: $suite_last"; else _se_last="no case was reported"; fi
+    printf 'test-gates: ABORTED %s after %d cases, %d of them failed; %s\n' "$_se_how" "$((pass + fail))" "$fail" "$_se_last"
+    rm -rf "$TMP"
+    [ "$1" -ne 0 ] || exit 1
+    exit "$1"
+  fi
+  rm -rf "$TMP"
+}
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap 'suite_exit $?' EXIT
 
 # The suite stands in a directory of its own, so that a command given an empty path runs there
 # and not in the checkout it was started from (#381).
@@ -74,7 +91,7 @@ mkdir "$TMP/.suite-cwd" && cd "$TMP/.suite-cwd" || exit 1
 # builder's status, takes only an existing directory under $TMP, and assigns after both.
 # The builder runs under `set -e` in a subshell of its own, so a failed step of its setup is its
 # status, and no builder has to chain its steps by hand.
-# `fixture_abort` is the one way out: one line on stderr, a mark, exit 1. The mark is for a stop
+# `fixture_abort` is the one way out: one line on stderr, a mark, exit 1, which `suite_exit` answers (#382). The mark is for a stop
 # inside a `$(…)` or a `( … )`, where `exit` ends that shell alone: the suite reads it before it
 # asks for another fixture, before it reports another result, and before its count.
 FIXTURE_STOP="$TMP/.fixture-stop"
@@ -152,12 +169,13 @@ report() { # report <name> <ok|no> <detail>
 # skipped: it said seventeen and nineteen, correct until review round 3 added one more of
 # each. Both recipes filter comments, or they match the line documenting them and return one
 # more than they should: `grep "chmod 000" … | grep -v "^#"`, `grep 'note_skip "' … | grep -v "^#"`.
-note_skip() { skipped=$((skipped+1)); printf '  skip %s — %s\n' "$1" "$2"; }
+note_skip() { fixture_stopped; skipped=$((skipped+1)); printf '  skip %s — %s\n' "$1" "$2"; }
 
 suite_finish() { # the file's last line: the failed cases again, the count, and the run's status
   fixture_stopped
   printf '\n'; suite_list 18
   printf 'test-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
+  suite_counted=1
   [ "$fail" -eq 0 ] || exit 1
 }
 # --- the frame ends -----------------------------------------------------------------------
@@ -18609,5 +18627,109 @@ test-gates: 2 passed, 0 failed, 1 skipped" ] || bad="$bad[$fr_s=$out|$(tr '\n' '
 done
 [ -z "$bad" ] && report "ending: a run where every case passes prints what it printed before" ok \
   || report "ending: a run where every case passes prints what it printed before" no "$bad"
+
+# 492. #382 AC3 — a run that ends before its count prints one ABORTED line last, which says how it
+#      ended, how many cases it had reported and which was the last, on stdout like the count it
+#      stands for, and ends non-zero: with the status the shell was leaving with, or 1 where that
+#      was 0.
+fr_script early <<'EOF'
+printf '%s\n' "$TMP" > "$1"
+[ "$2" = no-case ] || report "one passes" ok
+case $2 in
+  exit-0) exit 0 ;;
+  exit-3|no-case) exit 3 ;;
+  unbound) echo "$fr_never_set_382" ;;
+  redirection) : > "$TMP/no-such-directory/file" ;;
+esac
+report "two passes" ok
+[ "$2" = off-the-end ] || suite_finish
+EOF
+bad=""
+for fr_s in $fr_shells; do
+  for fr_m in exit-0 exit-3 no-case unbound redirection off-the-end; do
+    out=$(fr_run "$fr_s" early "$fr_d/early.tmp" "$fr_m")
+    case $fr_m in
+      exit-0) fr_st=0; fr_rc=1; fr_n=1 ;;
+      exit-3) fr_st=3; fr_rc=3; fr_n=1 ;;
+      no-case) fr_st=3; fr_rc=3; fr_n=0 ;;
+      off-the-end) fr_st=0; fr_rc=1; fr_n=2 ;;
+      *) fr_st=$out; fr_rc=$out; fr_n=1; [ "$out" != 0 ] || fr_rc=non-zero ;;
+    esac
+    case $fr_n in 0) fr_last='no case was reported' ;; 1) fr_last='last case reported: one passes' ;; *) fr_last='last case reported: two passes' ;; esac
+    [ "$out" = "$fr_rc" ] || bad="$bad[$fr_s-$fr_m-status=$out] "
+    [ "$(tail -n 2 "$fr_d/early.all")" = "
+test-gates: ABORTED with status $fr_st after $fr_n cases, 0 of them failed; $fr_last" ] || bad="$bad[$fr_s-$fr_m-last-line=$(sed -n '$p' "$fr_d/early.all")] "
+    [ "$(grep -c ABORTED "$fr_d/early.all")" = 1 ] || bad="$bad[$fr_s-$fr_m-ABORTED-lines=$(grep -c ABORTED "$fr_d/early.all")] "
+    ! grep -q 'passed, ' "$fr_d/early.all" || bad="$bad[$fr_s-$fr_m-a-count] "
+    [ "$fr_m" != unbound ] || grep -q fr_never_set_382 "$fr_d/early.all" || bad="$bad[$fr_s-the-shell's-own-message] "
+    [ "$fr_m" != exit-0 ] || [ "$(python3 -c "$fr_py" "$fr_s" "$fr_d/early.sh" "$fr_d/early.tmp" exit-0 2>/dev/null | sed -n '$p')" = "test-gates: ABORTED with status 0 after 1 cases, 0 of them failed; last case reported: one passes" ] \
+      || bad="$bad[$fr_s-ABORTED-is-not-on-stdout] "
+    fr_gone "$fr_d/early.tmp" || bad="$bad[$fr_s-$fr_m-its-TMP-is-left] "
+  done
+done
+[ -z "$bad" ] && report "ending: a run that never reached its count says ABORTED, last, and ends non-zero" ok \
+  || report "ending: a run that never reached its count says ABORTED, last, and ends non-zero" no "$bad"
+
+# 493. #382 AC3 — an aborted run prints its failed cases again above the ABORTED line, however it
+#      ended: 10 of them at most, and of 11 the first 9 and a line for the rest.
+fr_script fails-early <<'EOF'
+fx_382_in() { fixture fr_x fx_382_no_such_builder; echo "$fr_x"; }
+i=0; while [ "$i" -lt "$1" ]; do i=$((i+1)); report "case $i" no "detail $i"; done
+report "the last passes" ok
+case $2 in
+  exit-0) exit 0 ;;
+  unbound) echo "$fr_never_set_382" ;;
+  redirection) : > "$TMP/no-such-directory/file" ;;
+  stopped) fr_v=$(fx_382_in); note_skip "two" "it could not run" ;;
+esac
+suite_finish
+EOF
+bad=""
+for fr_s in $fr_shells; do
+  for fr_m in 2:exit-0 2:unbound 2:redirection 2:stopped 10:exit-0 11:exit-0; do
+    fr_n=${fr_m%:*}
+    out=$(fr_run "$fr_s" fails-early "$fr_n" "${fr_m#*:}")
+    case ${fr_m#*:} in exit-0) fr_st=0; fr_rc=1 ;; stopped) fr_st=1; fr_rc=1 ;; *) fr_st=$out; fr_rc=$out; [ "$out" != 0 ] || fr_rc=non-zero ;; esac
+    case $fr_n in
+      11) fr_k=12; fr_exp="$(fr_lines 1 9)
+  … and 2 more failed, each on a FAIL line where it ran" ;;
+      *) fr_k=$((fr_n + 2)); fr_exp=$(fr_lines 1 "$fr_n") ;;
+    esac
+    [ "$out|$(tail -n "$fr_k" "$fr_d/fails-early.all")" = "$fr_rc|
+$fr_exp
+test-gates: ABORTED with status $fr_st after $((fr_n + 1)) cases, $fr_n of them failed; last case reported: the last passes" ] \
+      || bad="$bad[$fr_s-$fr_m=$out|$(tail -n 2 "$fr_d/fails-early.all" | tr '\n' '|')] "
+    ! grep -q -e '  skip ' -e 'passed, ' "$fr_d/fails-early.all" || bad="$bad[$fr_s-$fr_m-it-went-on] "
+  done
+done
+[ -z "$bad" ] && report "ending: an aborted run says which cases had failed, ten lines at most" ok \
+  || report "ending: an aborted run says which cases had failed, ten lines at most" no "$bad"
+
+# 494. #382 AC5 — once a fixture builder has stopped the run inside a $(…), the run reports nothing
+#      more: no skip, no result, no fixture, no count. The builder's line, then the ABORTED line.
+fr_script stopped <<'EOF'
+fx_382_in() { fixture fr_x fx_382_no_such_builder; echo "$fr_x"; }
+report "one passes" ok
+fr_v=$(fx_382_in)
+case $1 in
+  skip) note_skip "two" "it could not run" ;;
+  report) report "two passes" ok ;;
+  fixture) fixture fr_y fx_382_another ;;
+esac
+suite_finish
+EOF
+bad=""
+for fr_s in $fr_shells; do
+  for fr_m in skip report fixture count; do
+    out=$(fr_run "$fr_s" stopped "$fr_m")
+    [ "$out" = 1 ] || bad="$bad[$fr_s-$fr_m-status=$out] "
+    [ "$(grep -c '^test-gates: fixture builder fx_382_no_such_builder failed' "$fr_d/stopped.all")" = 1 ] || bad="$bad[$fr_s-$fr_m-the-builder's-line] "
+    [ "$(tail -n 2 "$fr_d/stopped.all")" = "
+test-gates: ABORTED with status 1 after 1 cases, 0 of them failed; last case reported: one passes" ] || bad="$bad[$fr_s-$fr_m-last-line=$(sed -n '$p' "$fr_d/stopped.all")] "
+    ! grep -q -e '  skip ' -e 'two passes' -e fx_382_another -e 'passed, ' "$fr_d/stopped.all" || bad="$bad[$fr_s-$fr_m-it-went-on] "
+  done
+done
+[ -z "$bad" ] && report "ending: a fixture stopped inside a substitution ends the run, with nothing after it but ABORTED" ok \
+  || report "ending: a fixture stopped inside a substitution ends the run, with nothing after it but ABORTED" no "$bad"
 
 suite_finish
