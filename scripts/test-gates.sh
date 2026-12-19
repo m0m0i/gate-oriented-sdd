@@ -31,6 +31,37 @@ SUITE_FILES="$ROOT/scripts/test-gates.sh"
 # its installer at this machine's own Claude Code configuration and install (#361).
 unset GATE_SDD_HOOKS GATE_SDD_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT CLAUDE_ENV_FILE CLAUDE_PROJECT_DIR ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_AGENT GATE_SDD_HARNESS CLAUDE_CONFIG_DIR XDG_DATA_HOME
 
+# --- the frame begins ---------------------------------------------------------------------
+# How a run starts, counts and ends. The cases under "how a run ends" copy these lines out of the
+# suite's text, down to the line that says the frame ends, and run them as a process of their own,
+# so the frame stands on nothing above it but `set -u` (#382).
+#
+# The quality gate shows the last twenty lines of a failing validator, so those lines say which
+# cases failed. Every failed case is kept as one line, its detail on that line and cut at 200
+# bytes, and `suite_finish` prints them again directly above the count, 18 at most.
+pass=0; fail=0; skipped=0
+suite_last=""; suite_fails=""
+suite_fold() { # suite_fold <text> <bytes> — on one line, cut at that many bytes, a character the cut opened dropped whole
+  printf '%s' "$1" | LC_ALL=C tr '\n\r\t' '   ' | LC_ALL=C awk -v n="$2" '{
+    s = $0
+    if (length(s) > n) {
+      s = substr(s, 1, n); t = s; k = 0
+      while (k < 3 && t ~ /[\200-\277]$/) { t = substr(t, 1, length(t) - 1); k++ }
+      need = k
+      if (t ~ /[\300-\337]$/) need = 1; else if (t ~ /[\340-\357]$/) need = 2; else if (t ~ /[\360-\367]$/) need = 3
+      if (k < need) s = substr(t, 1, length(t) - 1)
+      s = s "…"
+    }
+    printf "%s", s }'
+}
+suite_list() { # suite_list <lines> — the failed cases again, on stderr: all of them when they fit in that many lines, else one fewer and a line for the rest
+  [ "$fail" -gt 0 ] || return 0
+  if [ "$fail" -le "$1" ]; then printf '%s' "$suite_fails" >&2
+  else
+    printf '%s' "$suite_fails" | sed -n "1,$(($1 - 1))p" >&2
+    printf '  … and %d more failed, each on a FAIL line where it ran\n' "$((fail - $1 + 1))" >&2
+  fi
+}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -76,12 +107,15 @@ fixture_at() { # fixture_at <builder> <directory> [<argument>...] — for a buil
 # who it is for"). Stated here, not read from the library, so a rewording is a decision this file
 # records; the cases that compare a whole block expect it too.
 ADR_PARA='This block is for the session doing the work. A reviewer that receives it ends its turn: it writes nothing, fixes nothing, starts nothing and waits for nothing.'
-pass=0; fail=0
-
 report() { # report <name> <ok|no> <detail>
   fixture_stopped
+  suite_last=$1
   if [ "$2" = ok ]; then pass=$((pass+1)); printf '  ok   %s\n' "$1"
-  else fail=$((fail+1)); printf '  FAIL %s — %s\n' "$1" "$3" >&2; fi
+  else
+    fail=$((fail+1)); printf '  FAIL %s — %s\n' "$1" "$3" >&2
+    suite_fails="$suite_fails  FAIL $(suite_fold "$1" 200) — $(suite_fold "$3" 200)
+"
+  fi
 }
 
 # A half that could not run is not a half that passed.
@@ -118,8 +152,15 @@ report() { # report <name> <ok|no> <detail>
 # skipped: it said seventeen and nineteen, correct until review round 3 added one more of
 # each. Both recipes filter comments, or they match the line documenting them and return one
 # more than they should: `grep "chmod 000" … | grep -v "^#"`, `grep 'note_skip "' … | grep -v "^#"`.
-skipped=0
 note_skip() { skipped=$((skipped+1)); printf '  skip %s — %s\n' "$1" "$2"; }
+
+suite_finish() { # the file's last line: the failed cases again, the count, and the run's status
+  fixture_stopped
+  printf '\n'; suite_list 18
+  printf 'test-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
+  [ "$fail" -eq 0 ] || exit 1
+}
+# --- the frame ends -----------------------------------------------------------------------
 
 # The harness checks a fixture's gate runs (#340). The quality gate runs hooks/harness-checks.sh
 # from its own directory before the `- Validators:` line, and fails closed on a missing check, so
@@ -18454,8 +18495,119 @@ fx_e=""
 [ -z "$bad" ] && report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" ok \
   || report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" no "$bad"
 
-fixture_stopped
-printf '\ntest-gates: %d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
-[ "$fail" -eq 0 ] || exit 1
+# --- how a run ends (#382) ----------------------------------------------------------------
+# An EXIT trap does not run in a subshell, so the one way to see what a run prints last is to run
+# one. `fr_script` copies the frame out of the suite's text by its two marker lines and puts a body
+# after it; `fr_run` runs that as a process under the shell it is given, and prints its status.
+# The process starts with HUP, INT and TERM at their defaults: a shell cannot trap a signal it was
+# started ignoring, and a job started with `&`, as the quality gate starts this suite, is started
+# ignoring INT.
+fr_d="$TMP/fr-382"; mkdir -p "$fr_d"
+fr_shells=sh; ! command -v dash >/dev/null 2>&1 || fr_shells="sh dash"
+fr_py='import os, signal, sys
+for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])'
+fr_frame() { ( IFS='
+'; set -f; awk '/^# --- the frame begins/ { on = 1 } on { print } /^# --- the frame ends/ { exit }' $SUITE_FILES ); }
+fr_script() { # fr_script <name> — the frame, then the body on stdin, as $fr_d/<name>.sh
+  { echo 'set -u'; fr_frame; cat; } > "$fr_d/$1.sh"
+}
+fr_run() { # fr_run <shell> <name> [<argument>...] — the run's status; all it printed is in $fr_d/<name>.all
+  _fr_sh=$1; _fr_n=$2; shift 2
+  python3 -c "$fr_py" "$_fr_sh" "$fr_d/$_fr_n.sh" "$@" > "$fr_d/$_fr_n.all" 2>&1; echo "$?"
+}
+fr_gone() { [ -s "$1" ] && [ ! -e "$(cat "$1")" ]; }   # the run wrote down where its own $TMP was, and removed it
+fr_lines() { # fr_lines <from> <to> — the lines that `report "case N" no "detail N"` leaves for the end
+  _fr_i=$1; while [ "$_fr_i" -le "$2" ]; do printf '  FAIL case %s — detail %s\n' "$_fr_i" "$_fr_i"; _fr_i=$((_fr_i+1)); done
+}
 
+# 489. #382 AC1 — a failed case is on one line again directly above the count, on stderr like the
+#      line where it failed: its name, then its detail on that line, cut at 200 bytes and never
+#      inside a character. The line where it failed stays whole.
+fr_a=$(printf '%0198d' 0)
+fr_script fails <<'EOF'
+printf '%s\n' "$TMP" > "$1"
+report "one passes" ok
+report "two fails" no "its detail,
+on two lines$(printf '\t')and a tab"
+report "three fails" no "${2}0é and more"
+report "four fails" no "${2}—and more"
+report "five fails" no "${2}é, which ends at the cut"
+report "six passes" ok
+suite_finish
+EOF
+bad=""
+case $(fr_frame | sed -n '$p') in '# --- the frame ends'*) ;; *) bad="$bad[the suite's text holds no frame] " ;; esac
+for fr_s in $fr_shells; do
+  out=$(fr_run "$fr_s" fails "$fr_d/fails.tmp" "$fr_a")
+  [ "$out" = 1 ] || bad="$bad[$fr_s-status=$out] "
+  [ "$(tail -n 6 "$fr_d/fails.all")" = "
+  FAIL two fails — its detail, on two lines and a tab
+  FAIL three fails — ${fr_a}0…
+  FAIL four fails — ${fr_a}…
+  FAIL five fails — ${fr_a}é…
+test-gates: 2 passed, 4 failed, 0 skipped" ] || bad="$bad[$fr_s-last-lines=$(tail -n 6 "$fr_d/fails.all" | cut -c1-40 | tr '\n' '|')] "
+  [ "$(grep -c '^  FAIL two fails — its detail,$' "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-the-line-where-it-failed] "
+  [ "$(grep -c "^on two lines$(printf '\t')and a tab\$" "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-its-second-line] "
+  [ "$(grep -c 'é and more$' "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-its-detail-whole] "
+  fr_gone "$fr_d/fails.tmp" || bad="$bad[$fr_s-its-TMP-is-left] "
+  python3 -c "$fr_py" "$fr_s" "$fr_d/fails.sh" "$fr_d/fails.tmp" "$fr_a" > "$fr_d/fails.out" 2> "$fr_d/fails.err"
+  [ "$(sed -n '$p' "$fr_d/fails.out")" = 'test-gates: 2 passed, 4 failed, 0 skipped' ] || bad="$bad[$fr_s-stdout-ends=$(sed -n '$p' "$fr_d/fails.out")] "
+  ! grep -q FAIL "$fr_d/fails.out" || bad="$bad[$fr_s-a-FAIL-line-on-stdout] "
+  [ "$(tail -n 4 "$fr_d/fails.err" | sed -n '1p')" = '  FAIL two fails — its detail, on two lines and a tab' ] || bad="$bad[$fr_s-stderr-ends] "
+done
+[ -z "$bad" ] && report "ending: a failed case is one line again, directly above the count" ok \
+  || report "ending: a failed case is one line again, directly above the count" no "$bad"
 
+# 490. #382 AC2 — 18 failed cases fit above the count, after the last case; of 19, the first 17
+#      and a line for the rest. The count stays last.
+fr_script fails-n <<'EOF'
+i=0; while [ "$i" -lt "$1" ]; do i=$((i+1)); report "case $i" no "detail $i"; done
+report "the last passes" ok
+$2
+EOF
+bad=""
+for fr_s in $fr_shells; do
+  out=$(fr_run "$fr_s" fails-n 1 suite_finish)
+  [ "$out|$(tail -n 3 "$fr_d/fails-n.all")" = "1|
+$(fr_lines 1 1)
+test-gates: 1 passed, 1 failed, 0 skipped" ] || bad="$bad[$fr_s-of-1=$out|$(tail -n 2 "$fr_d/fails-n.all" | tr '\n' '|')] "
+  out=$(fr_run "$fr_s" fails-n 18 suite_finish)
+  [ "$out|$(tail -n 21 "$fr_d/fails-n.all")" = "1|  ok   the last passes
+
+$(fr_lines 1 18)
+test-gates: 1 passed, 18 failed, 0 skipped" ] || bad="$bad[$fr_s-of-18=$out|$(tail -n 2 "$fr_d/fails-n.all" | tr '\n' '|')] "
+  out=$(fr_run "$fr_s" fails-n 19 suite_finish)
+  [ "$out|$(tail -n 20 "$fr_d/fails-n.all")" = "1|
+$(fr_lines 1 17)
+  … and 2 more failed, each on a FAIL line where it ran
+test-gates: 1 passed, 19 failed, 0 skipped" ] || bad="$bad[$fr_s-of-19=$out|$(tail -n 2 "$fr_d/fails-n.all" | tr '\n' '|')] "
+done
+[ -z "$bad" ] && report "ending: the failed cases and the count fit in twenty lines, however many failed" ok \
+  || report "ending: the failed cases and the count fit in twenty lines, however many failed" no "$bad"
+
+# 491. #382 AC4 — a run where every case passes prints what it printed before, to the byte, on
+#      stdout alone, and ends 0 with its $TMP removed.
+fr_script passes <<'EOF'
+printf '%s\n' "$TMP" > "$1"
+report "one passes" ok
+note_skip "two" "it could not run here"
+report "three passes" ok
+suite_finish
+EOF
+bad=""
+for fr_s in $fr_shells; do
+  out=$(fr_run "$fr_s" passes "$fr_d/passes.tmp")
+  [ "$out|$(cat "$fr_d/passes.all")" = "0|  ok   one passes
+  skip two — it could not run here
+  ok   three passes
+
+test-gates: 2 passed, 0 failed, 1 skipped" ] || bad="$bad[$fr_s=$out|$(tr '\n' '|' < "$fr_d/passes.all")] "
+  [ "$(wc -l < "$fr_d/passes.all" | tr -d ' ')" = 5 ] || bad="$bad[$fr_s-lines=$(wc -l < "$fr_d/passes.all" | tr -d ' ')] "
+  fr_gone "$fr_d/passes.tmp" || bad="$bad[$fr_s-its-TMP-is-left] "
+done
+[ -z "$bad" ] && report "ending: a run where every case passes prints what it printed before" ok \
+  || report "ending: a run where every case passes prints what it printed before" no "$bad"
+
+suite_finish
