@@ -67,6 +67,12 @@ Asked on 2026-12-16 and answered on 2026-12-18; the maintainer took the recommen
   - Case 495 red: no trap for `HUP`, for `INT`, for `TERM`, each alone; "the run does not ask for its signal traps"; `HUP`, `INT` and `TERM` ending the run with 1, each alone; "a signal is reported as a status"; "the last lines can be interrupted".
   - Case 496 red: "a stretch puts `TERM` back to its default", and the check reading no file, not reading `trap -`, and reading heredocs.
   - Not measured here: the cut under CI's `awk`, which the pull request's run is the first to show. Unpinned, as Risks says: the two seconds the gate leaves between its `TERM` and its `KILL`.
+- Review, 2026-12-19: CLEAN at `c1b9b42`, 0 BLOCKER and 0 HIGH, by `gate-sdd-reviewer` as a subagent. One MEDIUM and two LOW, recorded here and not fixed after the receipt; whether they are fixed on this branch or go to #383 is the maintainer's call.
+  - MEDIUM: case 496's check stops reading a file at a heredoc it cannot close (a `<<-` with an indented last line, or a `<<word` inside a string), says nothing of it, and passes on any count of stretches from 1 to 99. Measured after the review, with the check's own text run over the suite under both shells: `stretches=3`, which is all three, so nothing is unread today. A stretch added below such a heredoc would be.
+  - LOW: the `ABORTED` line is not last in two corners. The last case's name is printed as it is, so a name with a line break would split the line, and no name has one; and `rm -rf "$TMP"` runs after the line with its stderr open, so what it says of a fixture it cannot remove lands below. Both stay inside the twenty lines.
+  - LOW: where `dash` is not installed, the `dash` halves of cases 489 to 496 do not run and no `skip` line says so. `dash` is at `/bin/dash` here and on CI `sh` is `dash`.
+  - INFO: AC5 names a `( … )` too, and cases 493 and 494 stop inside a `$(…)`; the two take one path from the suite's side. AC3 lists `INT`, which the gate's check cannot trap, as said above.
+  - Not reproduced by the reviewer: the separate whole runs under each shell and their comparison with `main`'s, the mutations, and whether the `dash` halves ran in its own run.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
