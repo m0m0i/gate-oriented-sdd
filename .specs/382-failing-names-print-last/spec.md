@@ -1,5 +1,5 @@
 # Spec: the suite's last lines say which cases failed, or that the run was aborted
-- Slug: 382-failing-names-print-last   Issue: 382   Type: feature   Status: approved
+- Slug: 382-failing-names-print-last   Issue: 382   Type: feature   Status: done
 - Author: m0m0i   Date: 2026-12-16
 
 ## 1. Requirements (WHAT / WHY)
