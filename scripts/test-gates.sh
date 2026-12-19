@@ -60,13 +60,12 @@ suite_fold() { # suite_fold <text> <bytes> — on one line, cut at that many byt
     printf "%s", s }'
 }
 suite_list() { # suite_list <lines> — the failed cases again, on stderr: all of them when they fit in that many lines, else one fewer and a line for the rest
-  [ "$fail" -gt 0 ] || return 0
-  if [ "$fail" -le "$1" ]; then printf '%s' "$suite_fails" >&2
+  if [ "$fail" -le "$1" ]; then printf '%s' "$suite_fails"
   else
-    printf '%s' "$suite_fails" | sed -n "1,$(($1 - 1))p" >&2
-    printf '  … and %d more failed, each on a FAIL line where it ran\n' "$((fail - $1 + 1))" >&2
+    printf '%s' "$suite_fails" | sed -n "1,$(($1 - 1))p"
+    printf '  … and %d more failed, each on a FAIL line where it ran\n' "$((fail - $1 + 1))"
   fi
-}
+} >&2
 suite_exit() { # suite_exit <status> — the EXIT trap
   trap '' HUP INT TERM
   if [ -z "$suite_counted" ]; then
@@ -18549,17 +18548,20 @@ fr_lines() { # fr_lines <from> <to> — the lines that `report "case N" no "deta
 
 # 489. #382 AC1 — a failed case is on one line again directly above the count, on stderr like the
 #      line where it failed: its name, then its detail on that line, cut at 200 bytes and never
-#      inside a character. The line where it failed stays whole.
+#      inside a character of two, three or four bytes. The line where it failed stays whole.
 fr_a=$(printf '%0198d' 0)
 fr_script fails <<'EOF'
 printf '%s\n' "$TMP" > "$1"
 report "one passes" ok
 report "two fails" no "its detail,
-on two lines$(printf '\t')and a tab"
+on two lines$(printf '\t')and a tab$(printf '\r')and a return"
 report "three fails" no "${2}0é and more"
 report "four fails" no "${2}—and more"
 report "five fails" no "${2}é, which ends at the cut"
-report "six passes" ok
+report "six fails" no "${2%0}𝄞 and more"
+report "seven
+fails" no "a name on two lines"
+report "eight passes" ok
 suite_finish
 EOF
 bad=""
@@ -18567,20 +18569,22 @@ case $(fr_frame | sed -n '$p') in '# --- the frame ends'*) ;; *) bad="$bad[the s
 for fr_s in $fr_shells; do
   out=$(fr_run "$fr_s" fails "$fr_d/fails.tmp" "$fr_a")
   [ "$out" = 1 ] || bad="$bad[$fr_s-status=$out] "
-  [ "$(tail -n 6 "$fr_d/fails.all")" = "
-  FAIL two fails — its detail, on two lines and a tab
+  [ "$(tail -n 8 "$fr_d/fails.all")" = "
+  FAIL two fails — its detail, on two lines and a tab and a return
   FAIL three fails — ${fr_a}0…
   FAIL four fails — ${fr_a}…
   FAIL five fails — ${fr_a}é…
-test-gates: 2 passed, 4 failed, 0 skipped" ] || bad="$bad[$fr_s-last-lines=$(tail -n 6 "$fr_d/fails.all" | cut -c1-40 | tr '\n' '|')] "
+  FAIL six fails — ${fr_a%0}…
+  FAIL seven fails — a name on two lines
+test-gates: 2 passed, 6 failed, 0 skipped" ] || bad="$bad[$fr_s-last-lines=$(tail -n 8 "$fr_d/fails.all" | cut -c1-40 | tr '\n' '|')] "
   [ "$(grep -c '^  FAIL two fails — its detail,$' "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-the-line-where-it-failed] "
-  [ "$(grep -c "^on two lines$(printf '\t')and a tab\$" "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-its-second-line] "
+  [ "$(grep -c "^on two lines$(printf '\t')and a tab$(printf '\r')and a return\$" "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-its-second-line] "
   [ "$(grep -c 'é and more$' "$fr_d/fails.all")" = 1 ] || bad="$bad[$fr_s-its-detail-whole] "
   fr_gone "$fr_d/fails.tmp" || bad="$bad[$fr_s-its-TMP-is-left] "
   python3 -c "$fr_py" "$fr_s" "$fr_d/fails.sh" "$fr_d/fails.tmp" "$fr_a" > "$fr_d/fails.out" 2> "$fr_d/fails.err"
-  [ "$(sed -n '$p' "$fr_d/fails.out")" = 'test-gates: 2 passed, 4 failed, 0 skipped' ] || bad="$bad[$fr_s-stdout-ends=$(sed -n '$p' "$fr_d/fails.out")] "
+  [ "$(sed -n '$p' "$fr_d/fails.out")" = 'test-gates: 2 passed, 6 failed, 0 skipped' ] || bad="$bad[$fr_s-stdout-ends=$(sed -n '$p' "$fr_d/fails.out")] "
   ! grep -q FAIL "$fr_d/fails.out" || bad="$bad[$fr_s-a-FAIL-line-on-stdout] "
-  [ "$(tail -n 4 "$fr_d/fails.err" | sed -n '1p')" = '  FAIL two fails — its detail, on two lines and a tab' ] || bad="$bad[$fr_s-stderr-ends] "
+  [ "$(tail -n 6 "$fr_d/fails.err" | sed -n '1p')" = '  FAIL two fails — its detail, on two lines and a tab and a return' ] || bad="$bad[$fr_s-stderr-ends] "
 done
 [ -z "$bad" ] && report "ending: a failed case is one line again, directly above the count" ok \
   || report "ending: a failed case is one line again, directly above the count" no "$bad"
