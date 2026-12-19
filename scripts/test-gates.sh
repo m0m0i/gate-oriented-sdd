@@ -43,6 +43,7 @@ unset GATE_SDD_HOOKS GATE_SDD_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT CLAUDE_ENV_FILE CLA
 # above one ABORTED line, and ends non-zero whatever status the shell was leaving with. Whether the
 # count was printed is a flag, because `$?` is 0 in the trap after `exit 0` and after the file's
 # last line alike.
+# Under dash no signal reaches an EXIT trap, so HUP, INT and TERM are trapped to `exit`, which does.
 pass=0; fail=0; skipped=0
 suite_last=""; suite_fails=""; suite_counted=""; suite_sig=""
 suite_fold() { # suite_fold <text> <bytes> — on one line, cut at that many bytes, a character the cut opened dropped whole
@@ -79,8 +80,14 @@ suite_exit() { # suite_exit <status> — the EXIT trap
   fi
   rm -rf "$TMP"
 }
+suite_signals() { # HUP, INT and TERM leave through suite_exit; a stretch that listened for one of them itself calls this when it is done
+  trap 'suite_sig=HUP; exit 129' HUP
+  trap 'suite_sig=INT; exit 130' INT
+  trap 'suite_sig=TERM; exit 143' TERM
+}
 TMP=$(mktemp -d)
 trap 'suite_exit $?' EXIT
+suite_signals
 
 # The suite stands in a directory of its own, so that a command given an empty path runs there
 # and not in the checkout it was started from (#381).
@@ -4885,7 +4892,7 @@ t2_run e2e-block 20 sh "$t2d/child.sh" "$t2lib" "$t2d/e2e-block/run" block 'T2 d
 ( ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT
   t2_run e2e-agy 20 sh "$t2d/child.sh" "$t2lib" "$t2d/e2e-agy/run" block 'T2 driver: a "quoted" verdict' ) & t2_jobs="$t2_jobs $!"
 for p in $t2_jobs; do while kill -0 "$p" 2>/dev/null; do wait "$p"; done; done
-trap - TERM USR1
+trap - USR1; suite_signals
 
 # 271. #304 AC1/AC4 — a 20 s command at budget 2: the watchdog fires, writes `fired`, and the
 #      child is gone within budget + 5. RED-CAPABLE under "the watchdog writes fired and signals
@@ -5280,7 +5287,7 @@ done
   || report "a gate-lib.sh without a function the bounded gate calls blocks, naming it" no "$bad"
 
 for p in $t3_jobs; do while kill -0 "$p" 2>/dev/null; do wait "$p"; done; done
-trap - TERM USR1
+trap - USR1; suite_signals
 
 # 294. #304 AC1 — a 20 s validator after a fast one, at budget 3: the gate blocks within 8 s, and
 #      the block gives the budget and what set it, names the validator it cut off, and carries the
@@ -5634,7 +5641,7 @@ done
   || report "a gate-lib.sh without a function the bounded review gate calls blocks, naming it" no "$bad"
 
 for p in $t4_jobs; do while kill -0 "$p" 2>/dev/null; do wait "$p"; done; done
-trap - TERM USR1
+trap - USR1; suite_signals
 
 # 315. #304 AC6 — the scan cut off: a copy under .agents/hooks/ whose hooks.json gives it 13 s, so
 #      a budget of 3, and a `git` that sleeps 20 s on 2-slow's tip. The gate blocks within 8 s,
@@ -18731,5 +18738,99 @@ test-gates: ABORTED with status 1 after 1 cases, 0 of them failed; last case rep
 done
 [ -z "$bad" ] && report "ending: a fixture stopped inside a substitution ends the run, with nothing after it but ABORTED" ok \
   || report "ending: a fixture stopped inside a substitution ends the run, with nothing after it but ABORTED" no "$bad"
+
+# 495. #382 AC3 — HUP, INT and TERM, sent to the run and to the child it waits on, as a terminal
+#      and the gate's deadline send them, each end it with the ABORTED line, which names the
+#      signal, and with 128 and the signal's number; and one that arrives during the run's last
+#      lines does not cut them short.
+fr_script waits <<'EOF'
+report "one passes" ok
+echo $$ > "$1.pid"
+sh -c 'echo $$ > "$1.kid"; exec sleep 20' _ "$1"
+report "two passes" ok
+suite_finish
+EOF
+fr_script again <<'EOF'
+suite_list() { kill -s TERM $$; }
+report "one passes" ok
+exit 0
+EOF
+fr_signal() { # fr_signal <shell> <name> <signal> — the status of a run that was sent the signal, with the child it waited on
+  rm -f "$fr_d/$2.pid" "$fr_d/$2.kid"
+  ( i=0; while [ ! -s "$fr_d/$2.kid" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+    kill -s "$3" "$(cat "$fr_d/$2.pid")"; kill -s "$3" "$(cat "$fr_d/$2.kid")" ) >/dev/null 2>&1 &
+  _fr_k=$!
+  fr_run "$1" "$2" "$fr_d/$2"; wait "$_fr_k"
+}
+bad=""
+for fr_s in $fr_shells; do
+  for fr_m in HUP:129 INT:130 TERM:143; do
+    out=$(fr_signal "$fr_s" waits "${fr_m%:*}")
+    [ "$out" = "${fr_m#*:}" ] || bad="$bad[$fr_s-${fr_m%:*}-status=$out] "
+    [ "$(tail -n 2 "$fr_d/waits.all")" = "
+test-gates: ABORTED by ${fr_m%:*} after 1 cases, 0 of them failed; last case reported: one passes" ] || bad="$bad[$fr_s-${fr_m%:*}-last-line=$(sed -n '$p' "$fr_d/waits.all")] "
+    ! grep -q -e 'two passes' -e 'passed, ' "$fr_d/waits.all" || bad="$bad[$fr_s-${fr_m%:*}-it-went-on] "
+  done
+  out=$(fr_run "$fr_s" again)
+  [ "$out|$(sed -n '$p' "$fr_d/again.all")" = "1|test-gates: ABORTED with status 0 after 1 cases, 0 of them failed; last case reported: one passes" ] \
+    || bad="$bad[$fr_s-a-TERM-in-its-last-lines=$out|$(sed -n '$p' "$fr_d/again.all")] "
+done
+[ -z "$bad" ] && report "ending: HUP, INT and TERM each end the run with an ABORTED line that names the signal" ok \
+  || report "ending: HUP, INT and TERM each end the run with an ABORTED line that names the signal" no "$bad"
+
+# 496. #382 AC3 — a stretch of the suite that listens for TERM itself gives it back through
+#      `suite_signals` and never to its default, where a TERM would end the run with no line: a
+#      TERM after the line a stretch ends with, as the suite's text has it, ends the run with its
+#      ABORTED line. And the check that says so of every stretch finds one that does not, and
+#      fails a text with no stretch.
+fr_traps() { # fr_traps <file>... — each line that leaves HUP, INT or TERM away from suite_signals, then how many stretches gave them back
+  awk '
+    FNR == 1 { here = "" }
+    here != "" { if ($0 == here) here = ""; next }
+    /^[ \t]*#/ { next }
+    /^trap .*(HUP|INT|TERM)/ {
+      if ($2 == "-") print FILENAME ":" FNR ": puts a signal back to its default, where it ends the run with no line; say suite_signals"
+      else if (!open) open = FNR
+    }
+    /^(.*; *)?suite_signals *(;.*)?$/ { if (open) { open = 0; back++ } }
+    match($0, /<<-?[ \t]*[\047"\\]?[A-Za-z_][A-Za-z_0-9]*/) { here = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*[\047"\\]?/, "", here) }
+    END { if (open) print FILENAME ":" open ": listens for a signal and never says suite_signals again"; print "stretches=" back + 0 }
+  ' "$@"
+}
+bad=""
+out=$( IFS='
+'; set -f; fr_traps $SUITE_FILES )
+case $out in stretches=[1-9]|stretches=[1-9][0-9]) ;; *) bad="$bad[the-suite: $out] " ;; esac
+fr_end=$( IFS='
+'; set -f; awk '/^trap .*_escaped.*TERM/ { on = 1; next } on && /^trap - / { print; exit }' $SUITE_FILES )
+[ -n "$fr_end" ] || bad="$bad[the suite's text holds no stretch that listens for TERM] "
+{ printf '%s\n' "trap 'fr_escaped=TERM' TERM; trap 'fr_escaped=USR1' USR1" "$fr_end"; cat <<'EOF'
+report "one passes" ok
+echo $$ > "$1.pid"
+sh -c 'echo $$ > "$1.kid"; exec sleep 20' _ "$1"
+report "two passes" ok
+suite_finish
+EOF
+} | fr_script after-a-stretch
+for fr_s in $fr_shells; do
+  out=$(fr_signal "$fr_s" after-a-stretch TERM)
+  [ "$out|$(sed -n '$p' "$fr_d/after-a-stretch.all")" = "143|test-gates: ABORTED by TERM after 1 cases, 0 of them failed; last case reported: one passes" ] \
+    || bad="$bad[$fr_s-a-TERM-after-a-stretch=$out|$(sed -n '$p' "$fr_d/after-a-stretch.all")] "
+done
+fr_h='<''<'   # spelled apart, so that this case's own text holds no heredoc
+printf '%s\n' "trap 'x=1' TERM" 'trap - TERM USR1' "trap 'y=1' TERM; trap 'y=1' USR1" 'trap - USR1; suite_signals' \
+  "cat > f ${fr_h}'EOF'" "trap 'z=1' TERM" 'EOF' '# trap - TERM' "  trap 'w=1' TERM" 'trap - USR1' "trap 'v=1' INT" > "$fr_d/traps.sh"
+out=$(fr_traps "$fr_d/traps.sh")
+for fr_n in '2: puts a signal back' '11: listens for a signal'; do
+  case "$out" in *"traps.sh:$fr_n"*) ;; *) bad="$bad[line-$fr_n-not-found] " ;; esac
+done
+for fr_n in 1 3 4 5 6 7 8 9 10; do
+  case "$out" in *"traps.sh:$fr_n: "*) bad="$bad[line-$fr_n-found] " ;; esac
+done
+case "$out" in *"
+stretches=1") ;; *) bad="$bad[stretches-counted=$(printf '%s\n' "$out" | sed -n '$p')] " ;; esac
+[ "$(fr_traps /dev/null)" = "stretches=0" ] || bad="$bad[a-text-with-no-stretch=$(fr_traps /dev/null)] "
+[ -z "$bad" ] && report "ending: no stretch of the suite leaves TERM at its default, and the check that says so can fail" ok \
+  || report "ending: no stretch of the suite leaves TERM at its default, and the check that says so can fail" no "$bad"
 
 suite_finish
