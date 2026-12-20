@@ -1,0 +1,72 @@
+# Spec: the suite becomes a runner over a library and one file per subject, as a pure move
+- Slug: 383-the-suite-becomes-a-runner-over-files   Issue: 383   Type: chore   Status: draft
+- Author: m0m0i   Date: 2026-12-21
+
+## 1. Requirements (WHAT / WHY)
+- What changes: `scripts/test-gates.sh` keeps its path and becomes the runner. Its body moves to `scripts/test-gates/`: a library that holds no case, and one file per subject, sourced in one shell in an order the runner lists. ADR-14 supersedes the single-file decision of 2026-08-24, and the sentences that describe the suite as one file follow it.
+- **What must NOT change:**
+  - **The entry point.** `.github/workflows/ci.yml` and the `- Validators:` line run `./scripts/test-gates.sh`, and neither is in the diff.
+  - **The output.** At the commit that makes the move, a whole run prints what `main` at `98545e7` prints, byte for byte, under macOS `sh` and under `dash`: 550 passed, 0 failed, 1 skipped.
+  - **The text.** No case, helper, comment or heredoc is edited, and none changes place relative to the others. A subject that sits under another subject's header stays there (#387).
+  - **Never fail open.** The move must not add a way to run fewer cases and still print a count. It adds four, and each ends the run non-zero with no count line: a file the runner names that is missing or cannot be read, a file in the directory the runner does not name, a file without its last line, and a file that does not run to its last line.
+  - **No version bump.** `scripts/` is not shipped.
+- Why now: every later step of backlog row 3 needs files (#384 to #387). No pull request is open on 2026-12-21, so no branch has to move its cases by hand.
+- What is true today, measured on `main` at `98545e7`:
+  - The suite is 18,840 lines. 45 lines open a section (`# --- <subject> ---`), and two more of that shape are the frame's markers (#382). The 396 lines above the first section are not only helpers: lines 236 to 396 are sixteen cases with no header.
+  - `SUITE_FILES` already names "the files that hold this suite's text, one to a line" (#381). Cases 486 and 489 to 496 read the suite through it. One other case reads the suite's text, a recursive `grep` over `scripts/` for `assert`, which finds the same lines wherever they lie; no script outside the suite lists `scripts/`.
+  - `:(glob)scripts/**/*.sh` is on `- Source globs:`, so a file under `scripts/test-gates/` is source to both gates as the suite is now.
+  - A prototype, split by a script at every section and before the first case and sourced in a loop: its concatenation equals lines 20 to 18,839 of the suite; every piece passes `sh -n` and `dash -n` with nothing said; and a whole run's stdout is identical to the unsplit suite's under both shells (407 s and 339 s).
+  - **Under macOS `sh` a sourced file with a syntax error is skipped whole.** `.` returns 1 and the shell goes on: the prototype's runner printed a count and exited 0 with every case of that file missing. `dash` exits 2 there, as both shells do on the unsplit file. A `return` outside a function ends a sourced file silently under both shells; no file has one today.
+  - A file that is missing when `.` reaches it ends the shell under both, and the `EXIT` trap of #382 prints its `ABORTED` line.
+  - `git blame -C` follows a moved line back in 9 of the prototype's 47 files and stops at the move in the other 38. `git blame <the move>^ -- scripts/test-gates.sh` and `git log -S` still find any line.
+- Acceptance criteria:
+  - [ ] **AC1:** THE SUITE SHALL behave identically at the commit that makes the move: the same stdout as at `98545e7` under macOS `sh` and under `dash`, compared with `cmp`, with `.github/workflows/ci.yml` and `.steering/tech.md` untouched.
+  - [ ] **AC2:** The library and the files, in the runner's order and each without its last line, concatenated, SHALL equal lines 20 to 18,839 of `scripts/test-gates.sh` at `98545e7`, compared with `cmp`. Each one's last line is `suite_file_ran <its name>`, and the library holds no `report` call outside a function.
+  - [ ] **AC3:** WHEN a file the runner names is missing, is not a regular file, cannot be read, or does not end with its own last line, or a `*.sh` file under `scripts/test-gates/` is not named, THE RUNNER SHALL say so in one line on stderr that names the file, run no case, print no count line and exit non-zero.
+  - [ ] **AC4:** WHEN a file returns before its last line has run, by a syntax error under macOS `sh` or by a `return` outside a function, THE RUNNER SHALL stop there with one line on stderr that names the file, print no count line and exit non-zero, with #382's `ABORTED` line last.
+  - [ ] **AC5:** With two seeded mutants, one in a hook and one in a guard, a whole run SHALL fail the same cases, by name and in the same order, on the suite at `98545e7` and on the suite as this spec leaves it.
+  - [ ] **AC6:** ADR-14 SHALL record the reversal and name the commit that makes the move, and no sentence in the suite's header, `.steering/structure.md`, `docs/DESIGN.md`, `docs/CONTRACT.md` or `CONTRIBUTING.md` says the suite is one file or sends a new case to `scripts/test-gates.sh` itself.
+  - [ ] **AC7:** AC3 and AC4 hold under macOS `sh` and under `dash`, each shown by a case that is red before the runner's check exists and under a named mutation of the line it pins. `./scripts/check-version-bump.py` passes with no bump.
+- Out of scope:
+  - The Python in heredocs (#384); helpers and variables a file takes from another file, and the doubly defined `qg_repo` and `run_qg` (#385); one process per file, several at a time, and selection (#386); the longest files and subjects under the wrong header (#387); the comment cut.
+  - The frame's markers and the cases that copy the frame by them. #382's spec expected the markers to go here; they stay, because no case is edited.
+  - The findings #381's and #382's reviews left, all of which are edits to a case.
+  - `README.md`, `README.ja.md`, rule G-4 in the reviewer's rulebook and the comments in `hooks/`: each names the entry point, which still runs every case, and a comment in a shipped hook cannot change without a version bump.
+
+### Clarifications
+Asked and answered on 2026-12-21; the maintainer took the recommended answer to each.
+- **Q1. How does the runner close the file macOS `sh` skips?** With a last line in every file, which the runner checks before the first case and again after sourcing the file. It also catches a `return` outside a function, which a syntax check before the run would not. The cost is one line a file that is not in the old text; AC2 is written for it.
+- **Q2. Do the runner's checks get cases in this pull request, though the issue says the count line stays the same?** Yes, in a commit after the move. The move is proved on identical output and count (AC1); the cases then add their lines and the count grows.
+- Decided without asking, because the issue left them to the spec or the repository answers them:
+  - **The order is a list in the runner, and a file's name carries no number.** "A named file is missing" needs a list to be said at all: with the order in the names, a deleted file is fewer cases and a passing count. A list also keeps a name stable when #387 splits a file.
+  - **`ROOT` stays in the runner,** derived from `$0` as today. A sourced file sees the runner's `$0`. What a process of its own is given is #386's.
+  - **`git blame`:** the measurement above. ADR-14 names the move's commit and the two commands that still find a line's history.
+  - **The library ends where the first case begins,** at line 235 and not at the first section header as the issue says, so that it holds no case. The sixteen cases above the first header get a file. The text's order does not change, and #386 needs a library a process can source without running a case.
+  - **`CONTRIBUTING.md` joins the three documents the issue names,** because it tells a contributor which file a case goes in.
+
+## 2. Design (HOW)
+- Approach, and the order of operations:
+  - **The runner,** `scripts/test-gates.sh`: the header comment, `set -u`, `ROOT`, the list, the checks, the loop and `suite_finish`. It holds no case and no helper a case uses.
+  - **The list** is one name to a line, in the order the old file had: `lib`, then `review-gate-first-cases`, `review-gate-repository-wide`, `review-gate-unavailable-object`, `unreviewed-work`, `task-reader`, `quality-gate-basics`, `quality-gate-source-changed`, `quality-gate-committed-work`, `gates-shared-library`, `gate-block-exit-codes`, `gate-block-json`, `harness-variable`, `block-addressee`, `plugin-gates`, `deadline-bounds`, `bounded-child`, `quality-gate-deadline`, `review-gate-deadline`, `locks`, `locks-contract`, `steering-anchors`, `assets-find-the-library`, `assets-validator-budget`, `assets-gate-switched-off`, `receipt-schema`, `templates`, `steering-digest-flow`, `markdown-fences`, `templates-live-specs`, `skill-contracts`, `document-set`, `reviewers-contract-path`, `contract-path`, `readme-claims`, `antigravity-hook-commands`, `hooks-from-a-subdirectory`, `antigravity-steering-digest`, `manifests`, `leakage`, `gh-guard`, `version-bump`, `release-packaging`, `reviewer-allow-list`, `quality-gate-validator-not-found`, `fixtures`, `run-ending`. Each is `scripts/test-gates/<name>.sh`. A name is the subject and never the basename of a script it tests, so a search for `quality-gate.sh` finds one file.
+  - **Where the text is cut:** after line 19 (the runner keeps lines 1 to 17 and replaces 18 and 19, the `SUITE_FILES` line and its comment), before line 236, before each of the 45 section lines, and before the last line, `suite_finish`, which becomes the runner's. A file starts with its section line as moved, has no shebang and is not executable.
+  - **`SUITE_FILES`** is built from the list: the runner, then each file, so the cases that read the suite's text read all of it. The prototype's whole run had the files only; the whole run of T1 is the check on the runner being in it.
+  - **Before the first case,** for each name: the file is a regular file that can be read, and its last line is `suite_file_ran <name>`; then every `*.sh` in the directory is on the list. Any miss prints `test-gates: scripts/test-gates/<file> …. No case ran.` on stderr and exits 1. This runs before the library, so no trap is set and that line is the last.
+  - **In the loop:** `suite_ran=`, then `. <file>`, then `[ "$suite_ran" = <name> ]`, or one line on stderr and `exit 1`. `suite_file_ran` is the runner's own function, defined before the library, so the library is checked as every file is. After the library the `EXIT` trap is set, and that exit ends through `suite_exit`.
+  - **The cases for the runner** go in `scripts/test-gates/runner.sh`, the last name on the list, with helpers of their own. A case copies the runner into a tree under `$TMP`, gives it the real library and a stub for every other name that holds its last line only, and runs it as a process under `sh`, and under `dash` where `dash` is installed: once whole, to show the checks can pass, then with one thing wrong. The unreadable half is skipped for root, as the suite's other cases of that kind are.
+  - **Documents.** `docs/decisions/ADR-14-…md`: the 2026-08-24 decision and its three costs, what changed since (18,840 lines, about six minutes serial, a budget raised from 336 to 480), the decision, and what it costs: the four ways to run fewer cases and the check on each, and `git blame`. The suite's header loses the sentence of the old decision. `.steering/structure.md`, `docs/DESIGN.md`, `docs/CONTRACT.md` and `CONTRIBUTING.md` say where a case lives.
+  - Narrower, a syntax check before the run: the maintainer chose against it (Q1). Wider, the frame as a file of its own, or the cross-file helpers moved to the library now: both edit cases, and #385 owns the second.
+- Affected files: `scripts/test-gates.sh`; `scripts/test-gates/lib.sh`, the 46 subject files and `runner.sh`, all new; `docs/decisions/ADR-14-…md`, new; `.steering/structure.md`, `docs/DESIGN.md`, `docs/CONTRACT.md`, `CONTRIBUTING.md`. Nothing shipped.
+- **Coverage gap:** the suite has no case that says "the same cases ran". The proof is by comparison, made once per commit and recorded here: `cmp` of the text (AC2), `cmp` of a whole run's stdout under each shell (AC1), and the two mutants (AC5). The runner's four checks are new behaviour and get cases (AC3, AC4, AC7).
+- Rollback: revert the pull request and the file comes back whole. A branch that added cases to a subject file in between re-applies them by hand.
+- Risks and trade-offs:
+  - A branch cut before this that adds a case to `scripts/test-gates.sh` conflicts on merge, and moves its case to a subject file by hand. No pull request is open today.
+  - The last line is one more thing a new file has to carry. A file without it stops the run before any case, by name, so it cannot be forgotten quietly.
+  - `runner.sh` adds a helper or two that only it uses. It takes nothing from another subject file, so #385 has nothing to untangle there.
+  - One shell still runs everything, so the run is no faster. That is #386.
+
+## 3. Tasks (TDD-ordered)
+> One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
+- [ ] T1: record the baseline on `98545e7`, a whole run under macOS `sh` and `dash`, and one more with the two mutants applied; then the move, by a script kept out of the repository: the runner with its list and a plain loop, the library and the 46 files, no last lines yet; `cmp` of the text and of both shells' stdout, with `SUITE_FILES` naming the runner too (AC1, AC2 without the last lines)
+- [ ] T2: `runner.sh` with a case for each of AC3's and AC4's ways to run fewer cases, and one that the checks can pass — red against T1's runner — then the checks, `suite_file_ran` and the last line of every file — green; the whole run is `98545e7`'s lines and then the new cases' under both shells (AC2, AC3, AC4, AC7)
+- [ ] T3: ADR-14 naming T1's commit, the suite's header, and the four documents (AC6)
+- [ ] T4: run each named mutation of the runner's checks against its case, and the two seeded mutants as a whole run on the suite as T3 leaves it, and record both under Design; every validator on the `- Validators:` line, `sh hooks/harness-checks.sh` and `./scripts/check-version-bump.py` green (AC5, AC7)
