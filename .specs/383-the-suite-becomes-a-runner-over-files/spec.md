@@ -1,5 +1,5 @@
 # Spec: the suite becomes a runner over a library and one file per subject, as a pure move
-- Slug: 383-the-suite-becomes-a-runner-over-files   Issue: 383   Type: chore   Status: draft
+- Slug: 383-the-suite-becomes-a-runner-over-files   Issue: 383   Type: chore   Status: approved
 - Author: m0m0i   Date: 2026-12-21
 
 ## 1. Requirements (WHAT / WHY)
