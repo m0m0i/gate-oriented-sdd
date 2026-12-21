@@ -10,8 +10,10 @@
 #
 # It also covers assets/check-locks.py. That is a guard rather than a gate — it fails a
 # build instead of ending a turn — but it shares the property the gates are tested for:
-# it can exit 0 having verified nothing, which is indistinguishable from working. A
-# second suite was considered and rejected; one file, one CI step, one place to look.
+# it can exit 0 having verified nothing, which is indistinguishable from working.
+#
+# This file is the runner. The cases are in scripts/test-gates/, one file to a subject, behind
+# this one entry point: one CI step and one validator (#383, ADR-14).
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
