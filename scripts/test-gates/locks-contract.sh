@@ -219,3 +219,4 @@ case "$err" in *"no reviewer receipt exists"*) c3=ok ;; *) c3=no ;; esac
 [ "$c1$c2$c3" = "okokok" ] && report "missing-receipt message names waiting as valid" ok \
   || report "missing-receipt message names waiting as valid" no "blocks=$c1 waiting=$c2 kept-substring=$c3"
 
+suite_file_ran locks-contract

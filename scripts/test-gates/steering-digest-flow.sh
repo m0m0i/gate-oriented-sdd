@@ -82,3 +82,4 @@ case "$(cat "$TMP/dgout")" in *"degraded"*) c1=ok ;; *) c1=no ;; esac
 [ "$c1$c2" = "okok" ] && report "a gate-lib without gate_head_branch degrades the digest visibly" ok \
   || report "a gate-lib without gate_head_branch degrades the digest visibly" no "visible=$c1 clean-stderr=$c2"
 
+suite_file_ran steering-digest-flow

@@ -214,3 +214,4 @@ case "$mis_err" in *"names line 4 as a task"*) c3=ok ;; *) c3=no ;; esac
 [ "$out$c2$mis$c3" = "1ok1ok" ] && report "the scan numbers a spec's lines as the gates' reader does" ok \
   || report "the scan numbers a spec's lines as the gates' reader does" no "exit=$out (want 1) names-line-9=$c2 misnumbering-reader=$mis (want 1) says-so=$c3"
 
+suite_file_ran templates-live-specs

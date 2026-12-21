@@ -605,3 +605,4 @@ case "$err2" in *RAN-RED*) c3=ok ;; *) c3=no ;; esac
 [ "$c1$c2$c3" = okokok ] && [ "$t1$t2$left" = nonono ] && report "a token that cannot be written is removed, at a run's start and at its failure" ok \
   || report "a token that cannot be written is removed, at a run's start and at its failure" no "verdicts=$c1 names=$c2 ran-red=$c3 token-after-start=$t1 token-after-fail=$t2 left=$left err=$(printf '%s' "$err1" | head -c 200)"
 
+suite_file_ran quality-gate-committed-work

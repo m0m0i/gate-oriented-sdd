@@ -344,3 +344,4 @@ t0=$(ms_now); o=$(hl gate_hook_timeout quality-gate.sh 600 "$htd/big.json"); t1=
   && report "a 1 MB minified hook file is scanned in under a second" ok \
   || report "a 1 MB minified hook file is scanned in under a second" no "bytes=$sz answer=[$o] ms=$el"
 
+suite_file_ran deadline-bounds

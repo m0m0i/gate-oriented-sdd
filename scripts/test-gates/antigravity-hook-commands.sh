@@ -176,3 +176,4 @@ grep -q STEP-ONE "$TMP/agy_fc_exit_err" && ! grep -q NEVER "$TMP/agy_fc_exit_err
   || report "a fast check that calls exit still leaves {} on stdout" no "stdout+exit=$c1 ($out) stderr=$c2"
 
 
+suite_file_ran antigravity-hook-commands

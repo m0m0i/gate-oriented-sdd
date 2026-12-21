@@ -81,3 +81,4 @@ done
      "template-control=$c0 claude=$c1 antigravity=$c2 accuses-broken=$c3 only-broken=$c4 stop-rule-intact=$c5 first-instruction=$c6 [$out|$out3]"
 
 
+suite_file_ran reviewers-contract-path

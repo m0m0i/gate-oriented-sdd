@@ -2149,3 +2149,4 @@ fi
 case "$rv_out" in *"=no("*|"") report "Antigravity SDD reviewers have their frontmatter classified and rewritten with body and rulebook intact" no "$rv_out" ;;
   *) report "Antigravity SDD reviewers have their frontmatter classified and rewritten with body and rulebook intact" ok ;; esac
 
+suite_file_ran reviewer-allow-list

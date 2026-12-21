@@ -115,3 +115,4 @@ for chk in anc uw; do
     || report "$name finds the library from the session's shell by GATE_SDD_PLUGIN_ROOT, last" no "found=$a copy-wins=$b hooks-wins=$c set-wrong=$d names-value=$d2 nowhere=$e names-new=$e2 names-hooks=$e3 terminal-remedy=$f"
 done
 
+suite_file_ran assets-find-the-library

@@ -52,3 +52,4 @@ out=$(run_vbump "$r")
 
 
 
+suite_file_ran version-bump

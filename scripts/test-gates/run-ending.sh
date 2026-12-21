@@ -316,3 +316,4 @@ stretches=1") ;; *) bad="$bad[stretches-counted=$(printf '%s\n' "$out" | sed -n 
 [ -z "$bad" ] && report "ending: no stretch of the suite leaves TERM at its default, and the check that says so can fail" ok \
   || report "ending: no stretch of the suite leaves TERM at its default, and the check that says so can fail" no "$bad"
 
+suite_file_ran run-ending

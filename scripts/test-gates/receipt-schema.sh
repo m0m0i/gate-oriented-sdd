@@ -128,3 +128,4 @@ else
   fi
 fi
 
+suite_file_ran receipt-schema

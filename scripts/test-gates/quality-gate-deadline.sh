@@ -358,3 +358,4 @@ case "$err" in *"budget of 3 s, set by the \"timeout\" of 13 s that "*".agents/h
   && report "a hook file that binds the budget at the line's value is named as its source" ok \
   || report "a hook file that binds the budget at the line's value is named as its source" no "exit=$e ms=$ms names-file=$m err=$(printf '%s' "$err" | head -c 300)"
 
+suite_file_ran quality-gate-deadline

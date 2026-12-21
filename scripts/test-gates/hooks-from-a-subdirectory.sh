@@ -35,3 +35,4 @@ case "$out_rv" in *"exit=0"*) c6=ok ;; *) c6=no ;; esac
      "qg-exit=$c1 qg-json=$c2 rv-exit=$c3 rv-json=$c4 clean-qg-exit=$c5 clean-rv-exit=$c6"
 
 
+suite_file_ran hooks-from-a-subdirectory

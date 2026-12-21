@@ -309,3 +309,4 @@ d=$(reads "$(printf '## 3. Tasks\n-[x] T1\n- [] T2\n> - [x] T3')")
 [ "$a|$b|$c|$d" = "2 done 5 open |4 unplaced 6 done ||2 unplaced 3 unplaced 4 unplaced " ] && report "the task reader's remaining rules read as written" ok \
   || report "the task reader's remaining rules read as written" no "second Tasks heading=[$a] want [2 done 5 open ]; fence length=[$b] want [4 unplaced 6 done ]; exemption per fence=[$c] want []; markerless forms=[$d] want [2 unplaced 3 unplaced 4 unplaced ]"
 
+suite_file_ran task-reader

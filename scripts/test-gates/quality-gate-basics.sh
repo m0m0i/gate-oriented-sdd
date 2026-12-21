@@ -77,3 +77,4 @@ else
        "exit=$c1 json=$c2 msg=$c3 names-file=$c4"
 fi
 
+suite_file_ran quality-gate-basics

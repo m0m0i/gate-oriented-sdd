@@ -55,3 +55,4 @@ fi
   || report "gate_block escapes backslashes, quotes, tabs, and carriage returns as valid JSON" no \
      "json-parse failed or reason mismatch"
 
+suite_file_ran gate-block-exit-codes

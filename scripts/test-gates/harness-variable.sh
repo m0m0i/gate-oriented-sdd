@@ -45,3 +45,4 @@ done
 
 
 
+suite_file_ran harness-variable

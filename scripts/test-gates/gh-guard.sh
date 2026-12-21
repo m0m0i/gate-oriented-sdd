@@ -2153,3 +2153,4 @@ open(sys.argv[2], "w").write(d.replace("        if not result:\n            retu
        "skip=$g0 unregistered=$g1 exempt=$g2 registered=$g3 branch-newer=$g4 install-older=$g5 no-hook-at-origin=$g6 unreadable=$g7 none=$g8 cannot-start=$g9 speaks=$g10 exit-code=$g11 restored=$g12 no-python3=$g13"
 fi
 
+suite_file_ran gh-guard

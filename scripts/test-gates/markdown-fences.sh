@@ -526,3 +526,4 @@ else
 fi
 
 
+suite_file_ran markdown-fences

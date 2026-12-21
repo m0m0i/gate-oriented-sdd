@@ -144,3 +144,4 @@ if [ -s "$TMP/bs-fn.sh" ] && cmp -s "$TMP/bs-mk-lib-out" "$TMP/bs-mk-cp-out" \
      "discovered=$bs_regions/$c1 identical=$c2 cc-channels=$c3 agy-channels=$c4 marker-channels=$c5 (cc-exit=$bs_libexit/$bs_cpexit, agy-exit=$bs_agy_libexit/$bs_agy_cpexit, marker-exit=$bs_mk_libexit/$bs_mk_cpexit)"
 
 
+suite_file_ran gates-shared-library

@@ -98,3 +98,4 @@ adr_res="$adr_res$(adr_check plugin-gate "$TMP/adr.out" "$TMP/adr.err" "$rc" 2)"
   || report "the hand-written blocks say they are for the session doing the work" no "$adr_res"
 
 
+suite_file_ran block-addressee

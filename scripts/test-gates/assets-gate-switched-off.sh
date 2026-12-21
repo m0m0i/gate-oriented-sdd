@@ -193,3 +193,4 @@ if l=$(off_line); then case "$l" in *"unknown"*) i=ok ;; *) i="no($(printf '%s' 
 [ "$a$b$c$d$e$f$g$h$i" = "okokokokokokokokok" ] && report "plugin-gate says when this session runs no plugin auto-update pass, after the digest, and only then" ok \
   || report "plugin-gate says when this session runs no plugin auto-update pass, after the digest, and only then" no "disabled=$a forced=$b none=$c updates=$d traffic=$e stop=$f no-steering=$g stood-down=$h no-manifest=$i"
 
+suite_file_ran assets-gate-switched-off

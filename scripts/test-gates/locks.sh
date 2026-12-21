@@ -128,3 +128,4 @@ else
     || report "unreadable reviewer directory fails rather than being skipped" no "exit=$c1 msg=$c2"
 fi
 
+suite_file_ran locks

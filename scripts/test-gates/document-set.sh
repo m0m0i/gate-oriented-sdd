@@ -865,3 +865,4 @@ case "$err" in *"GEMINI.md for Antigravity"*) c7=ok ;; *) c7=no ;; esac
      "noharness-exit=$c1 names-file=$c2 names-needle=$c3 control=$c4 nopointers-exit=$c5 names-file2=$c6 names-needle2=$c7"
 
 
+suite_file_ran document-set

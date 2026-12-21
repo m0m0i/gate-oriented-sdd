@@ -744,3 +744,4 @@ case "$err" in *"README.md: the declaration's \`extraKnownMarketplaces\`"*) c18=
      "control=$c0 none-ja-exit=$c1 none-ja-msg=$c2 autoupdate-exit=$c3 autoupdate-msg=$c4 id-exit=$c5 id-msg=$c6 template-moved-exit=$c7 template-moved-msg=$c8 no-template-exit=$c9 no-template-msg=$c10 extra-key-exit=$c11 extra-key-msg=$c12 two-exit=$c13 two-msg=$c14 two-indented-exit=$c15 two-indented-msg=$c16 one-for-true-exit=$c17 one-for-true-msg=$c18"
 
 
+suite_file_ran readme-claims

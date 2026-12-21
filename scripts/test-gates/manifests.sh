@@ -672,3 +672,4 @@ done
 [ -z "$bad" ] && report "check-manifests reads each gate's ceiling from gate-lib.sh, and fails without it" ok \
   || report "check-manifests reads each gate's ceiling from gate-lib.sh, and fails without it" no "$bad"
 
+suite_file_ran manifests

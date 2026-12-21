@@ -183,3 +183,4 @@ else
   report "no shipped shell builds a spec path from a branch name outside gate_branch_specs" ok
 fi
 
+suite_file_ran quality-gate-source-changed

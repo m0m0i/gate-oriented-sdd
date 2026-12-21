@@ -233,3 +233,4 @@ gbt_t=$(( $(date +%s) - gbt_s ))
 [ "$c1" = ok ] && report "gate_block and gate_replay handle a 1 MB line in linear time" ok \
   || report "gate_block and gate_replay handle a 1 MB line in linear time" no "seconds=$gbt_t replay-exit=$gbt_rc"
 
+suite_file_ran gate-block-json

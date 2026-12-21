@@ -989,3 +989,4 @@ case "$err" in *"until it is committed"*) c3=ok ;; *) c3=no ;; esac
   || report "the receipt is read from the tree the spec was read from" no \
      "committed-clears=$c1 worktree-only-blocks=$c2 says-why=$c3"
 
+suite_file_ran review-gate-repository-wide

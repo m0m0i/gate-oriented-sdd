@@ -214,3 +214,4 @@ EOF
 
 run_gate() { ( cd "$1" && sh hooks/review-gate.sh 2>"$TMP/err" ; echo "exit=$?" ) }
 
+suite_file_ran lib

@@ -148,3 +148,4 @@ fi
      "slug-exit=$c1 slug-msg=$c2 root-exit=$c3 root-msg=$c4"
 
 
+suite_file_ran skill-contracts

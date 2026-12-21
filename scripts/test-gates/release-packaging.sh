@@ -96,3 +96,4 @@ case "$err" in *"missing required runtime component"*|*"missing: "*) c_pkg4=ok ;
 
 
 
+suite_file_ran release-packaging

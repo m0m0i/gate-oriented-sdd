@@ -323,3 +323,4 @@ fx_e=""
 [ -z "$bad" ] && report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" ok \
   || report "fixture: the suite stands under \$TMP, so an empty path is not the checkout" no "$bad"
 
+suite_file_ran fixtures

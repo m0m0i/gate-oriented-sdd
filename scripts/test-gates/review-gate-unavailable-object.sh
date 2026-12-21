@@ -515,3 +515,4 @@ case "$err" in *"cannot be resolved"*) c3=ok ;; *) c3=no ;; esac
 [ "$c1$c2$c3" = "okokok" ] && report "the scan names an unresolvable reviewed_sha" ok \
   || report "the scan names an unresolvable reviewed_sha" no "exit=$c1 names-branch=$c2 says-why=$c3"
 
+suite_file_ran review-gate-unavailable-object

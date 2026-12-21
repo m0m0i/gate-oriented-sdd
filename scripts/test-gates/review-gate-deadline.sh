@@ -331,3 +331,4 @@ case "$err" in *"that ceiling gives"*) bad="$bad file-wording" ;; esac
   && report "a quality budget at its most, with no hook file, is named as the line's, with the maximum's remedy" ok \
   || report "a quality budget at its most, with no hook file, is named as the line's, with the maximum's remedy" no "exit=$e ms=$ms missing:$bad err=$(printf '%s' "$err" | head -c 400)"
 
+suite_file_ran review-gate-deadline

@@ -159,3 +159,4 @@ out=$(run_gate "$r")
 case "$out" in *"exit=0"*) report "quoted globs do not cause a false block" ok ;;
                         *) report "quoted globs do not cause a false block" no "$out" ;; esac
 
+suite_file_ran review-gate-first-cases

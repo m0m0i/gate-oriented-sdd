@@ -1764,3 +1764,4 @@ z13=$(lk_report 1 'LEAK [fail] ref number(s) in the list: 2 3')
   || report "the leak checks refuse what the first review found uncased, and say when the hooks were not checked" no \
      "staged-git-fails=$z0 quoted-path-in-commits=$z1 path-after-revisions=$z2 empty-hooks-path=$z3 shim-only=$z4 not-checked-said=$z5 common-dir=$z6 blob-seam=$z7 tag-name=$z8 crlf=$z9 push-no-directory=$z10 push-unwritable=$z11 anchored-added-line=$z12 anchored-ref-name=$z13"
 
+suite_file_ran leakage

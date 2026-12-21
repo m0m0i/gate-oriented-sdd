@@ -628,3 +628,4 @@ fi
 [ -z "$bad" ] && report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" ok \
   || report "check-skill-contracts pins every skill reference file as linked from its owning SKILL.md" no "$bad"
 
+suite_file_ran quality-gate-validator-not-found

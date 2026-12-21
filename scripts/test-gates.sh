@@ -15,8 +15,9 @@
 set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-# Where this suite's text is: this file runs scripts/test-gates/<name>.sh for each name below,
-# in this order, in one shell (#383).
+# Where this suite's text is: this file runs scripts/test-gates/<name>.sh for each name below, in
+# this order, in one shell. A file is on this list or the run stops, and each ends with the line
+# `suite_file_ran <name>` (#383).
 SUITE_DIR="$ROOT/scripts/test-gates"
 SUITE_NAMES='
 lib
@@ -66,15 +67,37 @@ reviewer-allow-list
 quality-gate-validator-not-found
 fixtures
 run-ending
+runner
 '
+# A run that reaches fewer cases than the suite holds must not reach its count (#383). Before the
+# first case: every name is a file that can be read and ends with its own last line, and every
+# *.sh beside them is named. After a file is sourced: its last line ran, which a syntax error
+# under macOS sh and a `return` outside a function both skip without a word.
+suite_stop() { printf 'test-gates: scripts/test-gates/%s %s\n' "$1" "$2" >&2; exit 1; }
+suite_file_ran() { suite_ran=$1; }
 # The files that hold this suite's text, one to a line, for the cases that read it (#381).
 SUITE_FILES="$ROOT/scripts/test-gates.sh"
 for suite_name in $SUITE_NAMES; do
+  suite_file="$SUITE_DIR/$suite_name.sh"
+  [ -f "$suite_file" ] && [ -r "$suite_file" ] || suite_stop "$suite_name.sh" "is named by the runner and is not a file it can read. No case ran."
+  [ "$(tail -n 1 "$suite_file")" = "suite_file_ran $suite_name" ] || suite_stop "$suite_name.sh" "does not end with its last line, suite_file_ran $suite_name. No case ran."
   SUITE_FILES="$SUITE_FILES
-$SUITE_DIR/$suite_name.sh"
+$suite_file"
+done
+for suite_file in "$SUITE_DIR"/*.sh; do
+  case "
+$SUITE_FILES
+" in
+    *"
+$suite_file
+"*) ;;
+    *) suite_stop "${suite_file##*/}" "is not named by the runner. No case ran." ;;
+  esac
 done
 
+suite_ran=""
 for suite_name in $SUITE_NAMES; do
   . "$SUITE_DIR/$suite_name.sh"
+  [ "$suite_ran" = "$suite_name" ] || suite_stop "$suite_name.sh" "did not run to its last line. The suite stops here."
 done
 suite_finish

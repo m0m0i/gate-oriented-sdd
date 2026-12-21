@@ -373,3 +373,4 @@ case "$e:$o" in '0:{"decision":"continue","reason":"'*) ;; *) bad="$bad[antigrav
 [ -z "$bad" ] && report "a relative run dir blocks before the check starts" ok \
   || report "a relative run dir blocks before the check starts" no "$bad"
 
+suite_file_ran bounded-child

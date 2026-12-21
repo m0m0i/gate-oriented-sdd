@@ -370,3 +370,4 @@ case "$err" in *"is in PLACING but not in DOCUMENTS"*) c13=ok ;; *) c13=no ;; es
      "shipped-line=$c1 names=$c2 document-drifts=$c3 says-set=$c4 init-drifts=$c5 names-init=$c6 init-bare=$c7 says-placing=$c8 fidelity-gone=$c9 names-fidelity=$c10 empty-placing=$c11 placing-outside=$c12 says-shape=$c13"
 
 
+suite_file_ran contract-path

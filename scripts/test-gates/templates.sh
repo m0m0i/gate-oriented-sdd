@@ -224,3 +224,4 @@ out=$(run_templates "$r")
   || report "markup on either side cannot hide a split" no \
      "bold=$c1 names-line=$c2 emdash=$c3 numbered=$c4 empty-section=$c5 names-section=$c6 path-citation=$c7 backticked-red=$c8 slashed-red=$c9"
 
+suite_file_ran templates
