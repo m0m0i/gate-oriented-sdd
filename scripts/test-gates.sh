@@ -73,10 +73,15 @@ runner
 '
 # A run that reaches fewer cases than the suite holds must not reach its count (#383). Before the
 # first case: every name is a file that can be read and ends with its own last line, and every
-# *.sh beside them is named. After a file is sourced: its last line ran, which a syntax error
-# under macOS sh and a `return` outside a function both skip without a word.
+# *.sh directly beside them is named. Then, of every file sourced: its last line ran. A syntax
+# error under macOS sh, a `return` outside a function, and a `break` or a `continue` outside a loop
+# of the file's own each skip that line without a word. The last two act on the loop that sources
+# the file, so `suite_whole` is called at the top of each turn of that loop and after it, and never
+# after the file inside it.
 suite_stop() { printf 'test-gates: scripts/test-gates/%s %s\n' "$1" "$2" >&2; exit 1; }
-suite_file_ran() { suite_ran=$1; }
+suite_ran=""; suite_due=""; suite_at=""   # the names whose last line ran; the names sourced; the one sourced last
+suite_file_ran() { suite_ran="$suite_ran $1"; }
+suite_whole() { [ "$suite_ran" = "$suite_due" ] || suite_stop "$suite_at.sh" "did not run to its last line. The suite stops here."; }
 # The files that hold this suite's text, one to a line, for the cases that read it (#381).
 SUITE_FILES="$ROOT/scripts/test-gates.sh"
 for suite_name in $SUITE_NAMES; do
@@ -97,9 +102,10 @@ $suite_file
   esac
 done
 
-suite_ran=""
 for suite_name in $SUITE_NAMES; do
+  suite_whole
+  suite_due="$suite_due $suite_name"; suite_at=$suite_name
   . "$SUITE_DIR/$suite_name.sh"
-  [ "$suite_ran" = "$suite_name" ] || suite_stop "$suite_name.sh" "did not run to its last line. The suite stops here."
 done
+suite_whole
 suite_finish

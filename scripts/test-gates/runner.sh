@@ -3,24 +3,28 @@
 # so each way to do that is a case here. `rn_tree` builds a suite the real runner runs: the runner,
 # the real library, and for every other name on its list a file that holds its last line only.
 # `rn_run` runs it as a process under the shell it is given, leaves stdout in <tree>/out and stderr
-# in <tree>/err, and prints its status. $rn_a and $rn_b are the first two names after the library;
-# $rn_a reports one passing case in every tree, so a run that went on has something to count, and
-# leaves the text the runner gave it to read in <tree>/text.
+# in <tree>/err, and prints its status. $rn_a and $rn_b are the first two names after the library and
+# $rn_z is the last. $rn_a reports one passing case in every tree, so a run that went on has something
+# to count, and leaves the text the runner gave it to read in <tree>/text. Every file but the library
+# adds its name to <tree>/ran as it is sourced, which `rn_run` empties first.
 rn_shells=sh; ! command -v dash >/dev/null 2>&1 || rn_shells="sh dash"
-rn_a=""; rn_b=""
+rn_a=""; rn_b=""; rn_z=""
 for rn_n in $SUITE_NAMES; do
   if [ "$rn_n" = lib ]; then :; elif [ -z "$rn_a" ]; then rn_a=$rn_n; elif [ -z "$rn_b" ]; then rn_b=$rn_n; fi
+  rn_z=$rn_n
 done
+rn_ran() { printf 'echo %s >> "$ROOT/ran"\n' "$1"; }                   # the line that says a file was sourced
+rn_file() { rn_ran "$1"; printf 'suite_file_ran %s\n' "$1"; }           # a file that holds nothing else
 rn_tree() { # rn_tree <directory>
   mkdir -p "$1/scripts/test-gates"
   cp "$ROOT/scripts/test-gates.sh" "$1/scripts/test-gates.sh"
   cp "$SUITE_DIR/lib.sh" "$1/scripts/test-gates/lib.sh"
   for rn_n in $SUITE_NAMES; do
-    if [ "$rn_n" != lib ]; then printf 'suite_file_ran %s\n' "$rn_n" > "$1/scripts/test-gates/$rn_n.sh"; fi
+    if [ "$rn_n" != lib ]; then rn_file "$rn_n" > "$1/scripts/test-gates/$rn_n.sh"; fi
   done
-  printf 'printf "%%s\\n" "$SUITE_FILES" > "$ROOT/text"\nreport "one passes" ok\nsuite_file_ran %s\n' "$rn_a" > "$1/scripts/test-gates/$rn_a.sh"
+  { rn_ran "$rn_a"; printf 'printf "%%s\\n" "$SUITE_FILES" > "$ROOT/text"\nreport "one passes" ok\nsuite_file_ran %s\n' "$rn_a"; } > "$1/scripts/test-gates/$rn_a.sh"
 }
-rn_run() { "$1" "$2/scripts/test-gates.sh" > "$2/out" 2> "$2/err"; echo $?; }
+rn_run() { rm -f "$2/ran"; "$1" "$2/scripts/test-gates.sh" > "$2/out" 2> "$2/err"; echo $?; }
 # rn_none <tree> <status> <file> <what> — the run stopped before any case: status 1, nothing on
 # stdout, and that one line on stderr. Prints what it saw where that is not so.
 rn_none() {
@@ -88,7 +92,7 @@ for rn_s in $rn_shells; do
   out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_b.sh" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-another-file's-line: $out] "
   printf 'suite_file_ran %s\nreport "a case after the last line" ok\n' "$rn_b" > "$rn_f"
   out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_b.sh" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-a-line-after-it: $out] "
-  printf 'suite_file_ran %s\n' "$rn_b" > "$rn_f"
+  rn_file "$rn_b" > "$rn_f"
   [ "$(rn_run "$rn_s" "$rn_t")" = 0 ] || bad="$bad[$rn_s-put-back: the tree no longer passes] "
 done
 [ -z "$bad" ] && report "runner: a file that does not end with its own last line stops the run before any case" ok \
@@ -96,22 +100,35 @@ done
 
 bad=""
 rn_what="did not run to its last line. The suite stops here."
-for rn_s in $rn_shells; do
-  rn_t="$TMP/rn-cut-short-$rn_s"; fixture_at rn_tree "$rn_t"; rn_f="$rn_t/scripts/test-gates/$rn_b.sh"
-  printf 'return 0\nreport "a case after a return" ok\nsuite_file_ran %s\n' "$rn_b" > "$rn_f"
-  rn_st=$(rn_run "$rn_s" "$rn_t")
-  [ "$rn_st" = 1 ] || bad="$bad[$rn_s-return-status=$rn_st] "
-  [ "$(cat "$rn_t/err")" = "test-gates: scripts/test-gates/$rn_b.sh $rn_what" ] || bad="$bad[$rn_s-return-stderr=$(head -c 240 "$rn_t/err" | tr '\n' '|')] "
-  [ "$(cat "$rn_t/out")" = "  ok   one passes
+rn_aborted="  ok   one passes
 
-test-gates: ABORTED with status 1 after 1 cases, 0 of them failed; last case reported: one passes" ] || bad="$bad[$rn_s-return-stdout=$(head -c 240 "$rn_t/out" | tr '\n' '|')] "
-  printf 'report "a case before a syntax error" ok\nif then\nsuite_file_ran %s\n' "$rn_b" > "$rn_f"
+test-gates: ABORTED with status 1 after 1 cases, 0 of them failed; last case reported: one passes"
+# rn_cut <shell> <tree> <file> <what cut it short> — status 1, that file named on stderr and nothing else there, and
+# stdout ending at the one case that ran before it: no case of a later file, and no count
+rn_cut() {
+  rn_st=$(rn_run "$1" "$2")
+  [ "$rn_st" = 1 ] || bad="$bad[$1-$4-status=$rn_st] "
+  [ "$(cat "$2/err")" = "test-gates: scripts/test-gates/$3.sh $rn_what" ] || bad="$bad[$1-$4-stderr=$(head -c 240 "$2/err" | tr '\n' '|')] "
+  [ "$(cat "$2/out")" = "$rn_aborted" ] || bad="$bad[$1-$4-stdout=$(head -c 240 "$2/out" | tr '\n' '|')] "
+}
+for rn_s in $rn_shells; do
+  rn_t="$TMP/rn-cut-short-$rn_s"; fixture_at rn_tree "$rn_t"; rn_f="$rn_t/scripts/test-gates/$rn_b.sh"; rn_l="$rn_t/scripts/test-gates/$rn_z.sh"
+  for rn_w in 'return 0' continue break "suite_file_ran $rn_a; return 0"; do
+    { printf '%s\nreport "a case after it in the file" ok\n' "$rn_w"; rn_file "$rn_b"; } > "$rn_f"
+    { printf 'report "a case in a later file" ok\n'; rn_file "$rn_z"; } > "$rn_l"
+    rn_cut "$rn_s" "$rn_t" "$rn_b" "$rn_w"
+    rn_file "$rn_b" > "$rn_f"
+    { printf '%s\nreport "a case after it in the file" ok\n' "$rn_w"; rn_file "$rn_z"; } > "$rn_l"
+    rn_cut "$rn_s" "$rn_t" "$rn_z" "$rn_w-in-the-last-file"
+  done
+  rn_file "$rn_z" > "$rn_l"
+  { printf 'report "a case before a syntax error" ok\nif then\n'; rn_file "$rn_b"; } > "$rn_f"
   rn_st=$(rn_run "$rn_s" "$rn_t")
   case $rn_st in 0|'') bad="$bad[$rn_s-syntax-status=$rn_st] " ;; esac
   ! grep -q "$rn_counted" "$rn_t/out" || bad="$bad[$rn_s-syntax: a count was printed] "
   case $(sed -n '$p' "$rn_t/out") in "test-gates: ABORTED with status "*) ;; *) bad="$bad[$rn_s-syntax-last-line=$(sed -n '$p' "$rn_t/out")] " ;; esac
   grep -q "scripts/test-gates/$rn_b.sh" "$rn_t/err" || bad="$bad[$rn_s-syntax: stderr does not name the file: $(head -c 240 "$rn_t/err" | tr '\n' '|')] "
-  printf 'suite_file_ran %s\n' "$rn_b" > "$rn_f"
+  rn_file "$rn_b" > "$rn_f"
   { printf 'return 0\n'; cat "$SUITE_DIR/lib.sh"; } > "$rn_t/scripts/test-gates/lib.sh"
   out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" lib.sh "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-the-library-cut-short: $out] "
   cp "$SUITE_DIR/lib.sh" "$rn_t/scripts/test-gates/lib.sh"
@@ -132,4 +149,17 @@ $rn_t/scripts/test-gates/$rn_n.sh"; done
 done
 [ -z "$bad" ] && report "runner: the text it gives a case to read is itself and every file it names, in the order they run" ok \
   || report "runner: the text it gives a case to read is itself and every file it names, in the order they run" no "$bad"
+
+bad=""
+for rn_s in $rn_shells; do
+  rn_t="$TMP/rn-order-$rn_s"; fixture_at rn_tree "$rn_t"
+  rn_want=""
+  for rn_n in $SUITE_NAMES; do if [ "$rn_n" != lib ]; then rn_want="$rn_want$rn_n
+"; fi; done
+  rn_st=$(rn_run "$rn_s" "$rn_t")
+  [ "$rn_st" = 0 ] || bad="$bad[$rn_s-status=$rn_st] "
+  [ "$(cat "$rn_t/ran" 2>/dev/null)" = "${rn_want%?}" ] || bad="$bad[$rn_s: $(grep -c '' "$rn_t/ran" 2>/dev/null) files sourced, the first $(sed -n 1p "$rn_t/ran" 2>/dev/null), the last $(sed -n '$p' "$rn_t/ran" 2>/dev/null)] "
+done
+[ -z "$bad" ] && report "runner: every file on its list is sourced once, in the order of the list" ok \
+  || report "runner: every file on its list is sourced once, in the order of the list" no "$bad"
 suite_file_ran runner
