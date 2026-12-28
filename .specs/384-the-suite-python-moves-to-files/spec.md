@@ -1,5 +1,5 @@
 # Spec: the suite's three long Python bodies move from heredocs to files of their own
-- Slug: 384-the-suite-python-moves-to-files   Issue: 384   Type: chore   Status: approved
+- Slug: 384-the-suite-python-moves-to-files   Issue: 384   Type: chore   Status: done
 - Author: m0m0i   Date: 2026-12-28
 
 ## 1. Requirements (WHAT / WHY)
