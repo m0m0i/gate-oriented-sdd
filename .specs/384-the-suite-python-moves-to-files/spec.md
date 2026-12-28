@@ -56,9 +56,31 @@ Asked and answered on 2026-12-28; the maintainer took the recommended answer.
   - A traceback from the two bodies read on stdin still says `<stdin>`, with the line number now the file's own. The harness's says its path.
   - A branch that edits one of the three bodies conflicts on merge and re-applies its edit to the file. No pull request is open on 2026-12-28; #395's branch touches neither file.
   - The suite is 2,112 lines shorter in shell and no faster.
+- What the implementation found, 2026-12-28:
+  - The extraction is commit `449b9cb`. Its whole run, and the whole run of T2, print `main`'s stdout byte for byte under both shells.
+  - The guard mutant was shown to be caught before a whole run was spent on it: the harness alone, run against the mutated library, failed 2 of its 22 groups.
+  - T2's red is a runner that has the list and no check. A runner without the list stops on an unset name, which says nothing about the check.
+  - The comment at the top of `runner.sh` said what a stub held before #383's fifth task, which #383's second review recorded. It is corrected here, since T2 rewrites that sentence for the empty Python files.
+  - After T2 the diff of `gh-guard.sh` and `reviewer-allow-list.sh` against `fd88685` is what it was after T1: T2 touches neither.
+  - `gh-guard.sh` is 503 lines and `reviewer-allow-list.sh` 1,687. The suite's longest files are now `leakage.sh` (1,767), `reviewer-allow-list.sh`, `review-gate-repository-wide.sh` (992) and `document-set.sh` (868), which is #387's starting point.
+  - An unmutated whole run took 336 to 347 s on 2026-12-28, over eight runs, four under each shell.
+- Proof record, measured on 2026-12-28:
+  - **AC1.** At `fd88685`, at `449b9cb` and on the tree of T2, `894c681`: a whole run under macOS `sh` and under `dash`, 557 passed, 0 failed, 1 skipped, each stdout equal by `cmp` to the same shell's run at `fd88685`.
+  - **AC2.** `git show fd88685:scripts/test-gates/gh-guard.sh | sed -n '115,1765p'` equals `scripts/test-gates/gh-guard-harness.py` by `cmp`. From `git show fd88685:scripts/test-gates/reviewer-allow-list.sh`, lines 1,612 to 1,814 equal `hooks-file-rerender.py` and lines 1,865 to 2,122 equal `antigravity-reviewer-frontmatter.py`. `git diff --numstat fd88685` gives `2 1655` for `gh-guard.sh` and `2 467` for `reviewer-allow-list.sh`.
+  - **AC3 and AC5, the runner's lines.** 32 mutations of the text of T2, one at a time, each run against `lib.sh` and `runner.sh` from an empty directory under macOS `sh` and under `dash`, with the same result in both. Unmutated, the seven cases pass.
+    - Of the lines this spec adds, "a file it names that is missing, a directory or unreadable" red: "a named Python file is not checked before the run", "a named Python file need not be a regular file", "a named Python file need not be readable".
+    - "a *.sh file beside the others that it does not name" red: "a Python file that is not named passes".
+    - "with every file in place and whole" red: "the Python files are not known when the directory is read", "only the last Python file named is known".
+    - "the text it gives a case to read" red: "the Python files join the text a case reads".
+    - The 25 of #383's record that still apply, each red on the case #383 names for it. One of #383's 26 is not repeated: "only the first file beside them is looked at".
+  - **Red first, T2.** Against a runner with `SUITE_PY` and no check, the two cases fail on their Python halves under both shells: a missing, a directory-shaped and an unreadable file, and a `*.py` file that is not named.
+  - **AC4.** The mutants: in `scripts/claude-hooks/gh_guard_lib.py`, `"echo"` leaves `QUIET`, so `echo` is no longer a command that never runs its arguments; in `hooks/gate-lib.sh`, `[ "$_verdict" = CLEAN ]` reads `= CLEANX`. At `fd88685` and on the tree of T2: 532 passed, 25 failed, 1 skipped under both shells, the same 25 names in the same order and the same stdout, by `cmp`. Two of the 25 are the harness's groups ("the gh guard finds gh run by name, path, variable, wrapper or shell, and lets a gh word no command runs pass", and the one that blocks a gh word "in a variable, a substitution, xargs, inline code"), one is "the hooks file is re-rendered from the template that wrote it", and one is "Antigravity SDD reviewers have their frontmatter classified and rewritten".
+  - **AC5, the floor.** After the change the suite's heredocs hold 100 Python bodies of 755 lines, the longest 30 lines. The bodies of 40 lines or fewer are the same set before and after, compared by file, terminator, length and first line.
+  - **The final text,** `894c681`: the other nine validators, `sh hooks/harness-checks.sh` and `./scripts/check-version-bump.py fd88685` ("no shipped file changed") exit 0. `.github` and `.steering` are not in the diff.
+  - Not measured here: the suite under CI's `sh`, which the pull request's run is the first to show for this change.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
 - [x] T1: record the baseline on `fd88685`, a whole run under macOS `sh` and `dash`, and one more with the two mutants applied, each mutant chosen by reading the case that pins it; then the extraction; `cmp` of the three files against their old bodies, the `numstat` of the two subject files, and `cmp` of both shells' stdout (AC1, AC2)
 - [x] T2: the `*.py` halves in `runner.sh`'s two cases and the empty files in `rn_tree` — red against T1's runner — then `SUITE_PY`, the runner's two checks and ADR-14's line — green; each named mutation of the new lines against its case; a whole run under both shells, stdout still `fd88685`'s (AC1, AC3, AC5)
-- [ ] T3: the two seeded mutants as a whole run on the suite as T2 leaves it, compared with T1's; the count of Python bodies by length after the change; the proof record under Design; every validator on the `- Validators:` line, `sh hooks/harness-checks.sh` and `./scripts/check-version-bump.py` green (AC4, AC5)
+- [x] T3: the two seeded mutants as a whole run on the suite as T2 leaves it, compared with T1's; the count of Python bodies by length after the change; the proof record under Design; every validator on the `- Validators:` line, `sh hooks/harness-checks.sh` and `./scripts/check-version-bump.py` green (AC4, AC5)
