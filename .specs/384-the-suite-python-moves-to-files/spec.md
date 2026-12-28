@@ -59,6 +59,6 @@ Asked and answered on 2026-12-28; the maintainer took the recommended answer.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
-- [ ] T1: record the baseline on `fd88685`, a whole run under macOS `sh` and `dash`, and one more with the two mutants applied, each mutant chosen by reading the case that pins it; then the extraction; `cmp` of the three files against their old bodies, the `numstat` of the two subject files, and `cmp` of both shells' stdout (AC1, AC2)
+- [x] T1: record the baseline on `fd88685`, a whole run under macOS `sh` and `dash`, and one more with the two mutants applied, each mutant chosen by reading the case that pins it; then the extraction; `cmp` of the three files against their old bodies, the `numstat` of the two subject files, and `cmp` of both shells' stdout (AC1, AC2)
 - [ ] T2: the `*.py` halves in `runner.sh`'s two cases and the empty files in `rn_tree` — red against T1's runner — then `SUITE_PY`, the runner's two checks and ADR-14's line — green; each named mutation of the new lines against its case; a whole run under both shells, stdout still `fd88685`'s (AC1, AC3, AC5)
 - [ ] T3: the two seeded mutants as a whole run on the suite as T2 leaves it, compared with T1's; the count of Python bodies by length after the change; the proof record under Design; every validator on the `- Validators:` line, `sh hooks/harness-checks.sh` and `./scripts/check-version-bump.py` green (AC4, AC5)
