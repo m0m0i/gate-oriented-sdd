@@ -44,7 +44,7 @@ What crosses, who produces it, who consumes it, and what happens when they disag
 
 ## Where tests live
 
-`scripts/test-gates.sh` is the only test file. Each case builds a throwaway repository and runs the real hook or guard against it, with no model in the loop. There is no mirror tree: the code is shell and Python in four directories, and the tests are cases in one file named by the behaviour each pins. A new gate behaviour needs a new case, and a case that cannot fail is not one (G-4).
+`scripts/test-gates.sh` is the only test entry point. It runs the files under `scripts/test-gates/`, one per subject, in one shell, and stops without a count if one of them is missing, is not on its list or does not run to its end (ADR-14). Each case builds a throwaway repository and runs the real hook or guard against it, with no model in the loop. There is no mirror tree: the code is shell and Python in four directories, and the tests are cases in a file per subject, each named by the behaviour it pins. A new gate behaviour needs a new case, and a case that cannot fail is not one (G-4).
 
 ## Risks, and what would change course
 

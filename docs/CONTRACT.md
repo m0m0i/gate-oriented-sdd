@@ -30,7 +30,7 @@ Naming, file placement and module boundaries are `.steering/structure.md`'s.
 
 ## Testing
 
-Tests are `scripts/test-gates.sh`. Each case builds a throwaway repository and runs the real hook or guard against it, with no model in the loop and nothing mocked. Every new gate behaviour needs a case (`G-4`), and a case is shown to fail by reverting the fix before it ships.
+Tests are the cases under `scripts/test-gates/`, one file per subject, and `scripts/test-gates.sh` runs them all (ADR-14). Each case builds a throwaway repository and runs the real hook or guard against it, with no model in the loop and nothing mocked. Every new gate behaviour needs a case (`G-4`), and a case is shown to fail by reverting the fix before it ships.
 
 "Done" for a spec branch is every task ticked, every validator green, the reviewer's verdict CLEAN, and a receipt at `.specs/<slug>/.review-receipt` naming the reviewed commit. The review gate refuses to end the turn otherwise.
 
