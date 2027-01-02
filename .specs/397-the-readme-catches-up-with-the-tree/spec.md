@@ -1,5 +1,5 @@
 # Spec: the README catches up with the tree in three places
-- Slug: 397-the-readme-catches-up-with-the-tree   Issue: 397   Type: chore   Status: approved
+- Slug: 397-the-readme-catches-up-with-the-tree   Issue: 397   Type: chore   Status: done
 - Author: m0m0i   Date: 2027-01-02
 
 ## 1. Requirements (WHAT / WHY)
