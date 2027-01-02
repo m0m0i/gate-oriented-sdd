@@ -71,9 +71,16 @@ fixtures
 run-ending
 runner
 '
+# The Python the suite keeps in files of its own, one name to a line: scripts/test-gates/<name>.py.
+# A body of more than 40 lines is a file; a shorter one is a heredoc beside the case that runs it (#384).
+SUITE_PY='
+gh-guard-harness
+hooks-file-rerender
+antigravity-reviewer-frontmatter
+'
 # A run that reaches fewer cases than the suite holds must not reach its count (#383). Before the
-# first case: every name is a file that can be read and ends with its own last line, and every
-# *.sh directly beside them is named. Then, of every file sourced: its last line ran. A syntax
+# first case: every name is a file that can be read, a *.sh one ends with its own last line, and
+# every *.sh and *.py directly beside them is named. Then, of every file sourced: its last line ran. A syntax
 # error under macOS sh, a `return` outside a function, and a `break` or a `continue` outside a loop
 # of the file's own each skip that line without a word. The last two act on the loop that sources
 # the file, so `suite_whole` is called at the top of each turn of that loop and after it, and never
@@ -91,9 +98,16 @@ for suite_name in $SUITE_NAMES; do
   SUITE_FILES="$SUITE_FILES
 $suite_file"
 done
-for suite_file in "$SUITE_DIR"/*.sh; do
+suite_py=""
+for suite_name in $SUITE_PY; do
+  suite_file="$SUITE_DIR/$suite_name.py"
+  [ -f "$suite_file" ] && [ -r "$suite_file" ] || suite_stop "$suite_name.py" "is named by the runner and is not a file it can read. No case ran."
+  suite_py="$suite_py
+$suite_file"
+done
+for suite_file in "$SUITE_DIR"/*.sh "$SUITE_DIR"/*.py; do
   case "
-$SUITE_FILES
+$SUITE_FILES$suite_py
 " in
     *"
 $suite_file

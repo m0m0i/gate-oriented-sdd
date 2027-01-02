@@ -1,7 +1,8 @@
 # --- the runner: it names every file, and every file runs to its last line (#383) -------------------
 # The runner is the one place that can run fewer cases than the suite holds and still print a count,
 # so each way to do that is a case here. `rn_tree` builds a suite the real runner runs: the runner,
-# the real library, and for every other name on its list a file that holds its last line only.
+# the real library, for every other name on its list a file that says it was sourced and holds its
+# last line, and for every name on its list of Python files an empty one, which nothing runs.
 # `rn_run` runs it as a process under the shell it is given, leaves stdout in <tree>/out and stderr
 # in <tree>/err, and prints its status. $rn_a and $rn_b are the first two names after the library and
 # $rn_z is the last. $rn_a reports one passing case in every tree, so a run that went on has something
@@ -13,6 +14,7 @@ for rn_n in $SUITE_NAMES; do
   if [ "$rn_n" = lib ]; then :; elif [ -z "$rn_a" ]; then rn_a=$rn_n; elif [ -z "$rn_b" ]; then rn_b=$rn_n; fi
   rn_z=$rn_n
 done
+rn_p=""; for rn_n in $SUITE_PY; do if [ -z "$rn_p" ]; then rn_p=$rn_n; fi; done
 rn_ran() { printf 'echo %s >> "$ROOT/ran"\n' "$1"; }                   # the line that says a file was sourced
 rn_file() { rn_ran "$1"; printf 'suite_file_ran %s\n' "$1"; }           # a file that holds nothing else
 rn_tree() { # rn_tree <directory>
@@ -22,6 +24,7 @@ rn_tree() { # rn_tree <directory>
   for rn_n in $SUITE_NAMES; do
     if [ "$rn_n" != lib ]; then rn_file "$rn_n" > "$1/scripts/test-gates/$rn_n.sh"; fi
   done
+  for rn_n in $SUITE_PY; do : > "$1/scripts/test-gates/$rn_n.py"; done
   { rn_ran "$rn_a"; printf 'printf "%%s\\n" "$SUITE_FILES" > "$ROOT/text"\nreport "one passes" ok\nsuite_file_ran %s\n' "$rn_a"; } > "$1/scripts/test-gates/$rn_a.sh"
 }
 rn_run() { rm -f "$2/ran"; "$1" "$2/scripts/test-gates.sh" > "$2/out" 2> "$2/err"; echo $?; }
@@ -60,6 +63,17 @@ for rn_s in $rn_shells; do
     out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_b.sh" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-unreadable: $out] "
     chmod 644 "$rn_f"
   fi
+  rn_f="$rn_t/scripts/test-gates/$rn_p.py"
+  mv "$rn_f" "$rn_t/kept"
+  out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_p.py" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-a-python-file-missing: $out] "
+  mkdir "$rn_f"
+  out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_p.py" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-a-python-file-a-directory: $out] "
+  rmdir "$rn_f"; mv "$rn_t/kept" "$rn_f"
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$rn_f"
+    out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" "$rn_p.py" "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-a-python-file-unreadable: $out] "
+    chmod 644 "$rn_f"
+  fi
   mv "$rn_t/scripts/test-gates/lib.sh" "$rn_t/kept"
   out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" lib.sh "$rn_what"); [ -z "$out" ] || bad="$bad[$rn_s-the-library-missing: $out] "
   mv "$rn_t/kept" "$rn_t/scripts/test-gates/lib.sh"
@@ -74,7 +88,9 @@ for rn_s in $rn_shells; do
   rn_t="$TMP/rn-unnamed-$rn_s"; fixture_at rn_tree "$rn_t"
   printf 'report "a case nobody runs" ok\n' > "$rn_t/scripts/test-gates/zz-not-named.sh"
   out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" zz-not-named.sh "is not named by the runner. No case ran."); [ -z "$out" ] || bad="$bad[$rn_s-not-named: $out] "
-  mv "$rn_t/scripts/test-gates/zz-not-named.sh" "$rn_t/scripts/test-gates/zz-not-named.txt"
+  mv "$rn_t/scripts/test-gates/zz-not-named.sh" "$rn_t/scripts/test-gates/zz-not-named.py"
+  out=$(rn_none "$rn_t" "$(rn_run "$rn_s" "$rn_t")" zz-not-named.py "is not named by the runner. No case ran."); [ -z "$out" ] || bad="$bad[$rn_s-a-python-file-not-named: $out] "
+  mv "$rn_t/scripts/test-gates/zz-not-named.py" "$rn_t/scripts/test-gates/zz-not-named.txt"
   [ "$(rn_run "$rn_s" "$rn_t")" = 0 ] || bad="$bad[$rn_s-not-a-sh-file: $(head -c 200 "$rn_t/err" | tr '\n' '|')] "
 done
 [ -z "$bad" ] && report "runner: a *.sh file beside the others that it does not name stops the run before any case" ok \
