@@ -10,7 +10,7 @@ The version table below carries a date beside each row. Claude Code's row was re
 
 | Component | Version |
 | :-- | :-- |
-| Claude Code | 2.1.326 — the #361 section's registered runs of 2026-11-19, in the copy the desktop app bundles. 2.1.325 — the #361 section of 2026-11-16. 2.1.300 — the #304 section of 2026-10-16. 2.1.296 — the #239 section of 2026-10-12. 2.1.294 — the #274 section of 2026-10-10: the terminal CLI, started from a desktop-app session whose own copy was 2.1.295; its F3 ran on the maintainer's second machine, the app's copy 2.1.295 and its terminal CLI 2.1.296. 2.1.293 — the #263 and #264 section of 2026-10-08, and #265's of 2026-10-08 and 2026-10-09. 2.1.292 was the #257 section of 2026-10-07, and the session #265's U1 records. 2.1.290 was the #256 section of 2026-10-06 and 2026-10-07. 2.1.289 was the maintainer's run of 2026-10-06 on gate-sdd 0.22.0 and the 2026-10-05 section. The 2026-09-05 sections were run at 2.1.252, and the 2026-08-21 rows at 2.1.238 |
+| Claude Code | 2.1.358 — the #397 section of 2027-01-02, which ran `claude plugin details` and no session. 2.1.326 — the #361 section's registered runs of 2026-11-19, in the copy the desktop app bundles. 2.1.325 — the #361 section of 2026-11-16. 2.1.300 — the #304 section of 2026-10-16. 2.1.296 — the #239 section of 2026-10-12. 2.1.294 — the #274 section of 2026-10-10: the terminal CLI, started from a desktop-app session whose own copy was 2.1.295; its F3 ran on the maintainer's second machine, the app's copy 2.1.295 and its terminal CLI 2.1.296. 2.1.293 — the #263 and #264 section of 2026-10-08, and #265's of 2026-10-08 and 2026-10-09. 2.1.292 was the #257 section of 2026-10-07, and the session #265's U1 records. 2.1.290 was the #256 section of 2026-10-06 and 2026-10-07. 2.1.289 was the maintainer's run of 2026-10-06 on gate-sdd 0.22.0 and the 2026-10-05 section. The 2026-09-05 sections were run at 2.1.252, and the 2026-08-21 rows at 2.1.238 |
 | Antigravity CLI (`agy`) | 1.5.18 and 1.5.20 — the #362 section of 2026-11-30, whose P1–P3 tool-matrix probes ran on 1.5.18 and whose V1–V4 reviewer runs ran on 1.5.20. 1.5.6 and 1.5.7 — the #355 section of 2026-11-13, whose E1 ran on 1.5.6 and whose E2 and E3 ran on 1.5.7. 1.4.7 — the #324 section of 2026-10-26, whose R0 ran on 1.4.0. 1.3.3 — the #239 section of 2026-10-12, and verified 2026-10-11 (A1–A14 run sheet from 2026-10-11 deep review, headless `agy -p` in trusted scratch fixture). 1.2.16 was the maintainer's run of 2026-10-06 on gate-sdd 0.22.0, the #256 section's V5, and #257's `agy plugin help`. The 2026-08-21 rows were run at 1.1.17 |
 | Antigravity IDE | Discontinued; removed from active target matrix. (Historical: 2.3.1 verified 2026-08-21) |
 | Platform | macOS (darwin, arm64) |
@@ -288,6 +288,41 @@ Run 2026-09-12 (#126), gate-sdd 0.7.0 (`skills/` identical to the installed copy
 **What earlier records get wrong now.** `README.md` said ~1,300 tokens always-on for "thirteen skills and three reviewers", and that the rulebooks "are not registered components at all": the first figure is now ~1,000 and the second sentence was false until this branch. `docs/fidelity.md` said Antigravity "does not auto-discover arbitrary agent files on disk", which its plugin loader contradicts. The reviewer's C-7 named `agents/*/rules/*.md` and called the risk "phantom subagents"; in the plugin it was nine real registrations. All three are corrected on this branch.
 
 **What this run does not support:** that a rulebook *with* frontmatter registers as an agent in a project's `.claude/agents/`. The guard and five documents say so, from Claude Code's behaviour in a plugin's `agents/` and from a project's frontmatter-less files not registering; the positive case in a project was not run. Nor what the Antigravity runtime does with the files its loader processes. `agy plugin validate` is a validator, and no Antigravity session was started. Which eight of the twelve files it counted was not established either. Whether a plugin-registered reviewer, invoked before `init`, fails on its missing contract or guesses a path was read from the reviewer's text and not run. And `.claude/CLAUDE.md` with a relative import was measured in this repository only, which is evidence for #239 and not an answer to it.
+
+## What `claude plugin details` reports for 0.49.0 (#397)
+
+**Run on 2027-01-02 (#397), Claude Code 2.1.358**, as `claude plugin details gate-sdd`, on a machine with gate-sdd 0.49.0 installed (`gate-sdd 0.49.0`, `Source: gate-sdd@gate-oriented-sdd`). The shipped paths on `main` at `f300e1f` do not differ from the `gate-sdd--v0.49.0` tag: `git diff --stat gate-sdd--v0.49.0..f300e1f -- skills reviewers hooks assets plugin.json .claude-plugin` prints nothing. The command printed `Skills (13)`, `Agents (0)`, `Hooks (2)  Stop, SessionStart` and `Always-on: ~741 tok`, and this table, in its own order:
+
+| Skill | Always-on | On-invoke |
+| :-- | --: | --: |
+| `init` | ~70 | ~3.1k |
+| `contract` | ~70 | ~1.4k |
+| `design-doc` | ~60 | ~970 |
+| `archive` | ~60 | ~740 |
+| `roadmap` | ~40 | ~990 |
+| `backlog` | ~60 | ~3.4k |
+| `clarify` | ~60 | ~510 |
+| `worklog` | ~50 | ~470 |
+| `spec` | ~50 | ~1.8k |
+| `prd` | ~60 | ~990 |
+| `implement` | ~50 | ~2.5k |
+| `sprint` | ~60 | ~1.6k |
+| `northstar` | ~60 | ~820 |
+
+The command calls the per-skill figures rounded and all of its counts estimates. The thirteen always-on figures sum to 750 against the ~741 it reports, so the READMEs write the total as ~740. The seven inception skills (`northstar`, `prd`, `design-doc`, `roadmap`, `backlog`, `sprint` and `contract`) sum to ~410.
+
+**What this replaces in the READMEs.** "~1,000 tokens always-on" was the ~1,028 of the 2026-10-05 run above, and "~580" for the inception skills was set by #219 on 2026-09-30. Both READMEs now give ~740 and ~410, and name 0.49.0 as the version they were measured on.
+
+**What it could not measure, and what the READMEs say instead.** The command lists what the plugin registers, and since #235 that is no agent. So it gives no figure for the three reviewers ("about 2,100" on invoke), for the description of the one reviewer a project installs ("about 100"), or for the rulebooks and the contract ("~5,900", which the section above already calls older than its run). The READMEs now state all three without a number, as "several thousand tokens" together. What was measured for that phrase is size on disk at `f300e1f`: the three reviewers are 7,524 bytes, their six rulebooks 15,382 and the contract 9,534, which is 32,440 bytes.
+
+**The acceptance criteria this table does not carry.** AC1, AC2 and AC5 are sentences changed in both READMEs, and nothing mechanical reads them. They were read place by place: a word diff of each README against `f300e1f` shows the same six sentences changed in each, and nothing else. `check-readme-claims.py`, `check-markdown-fences.py` and `check-leakage.sh` pass on the result, `check-version-bump.py f300e1f` reports that no shipped file changed, and the suite printed 557 passed, 0 failed, 1 skipped under macOS `sh`, in the author's run and in the reviewer's.
+
+### What this run does not support
+
+- **That a session's context grows by ~741 tokens.** The figure is the command's projection. No session's usage was read.
+- **A token count for the reviewers, their rulebooks or the contract.** Bytes on disk are not tokens, and no tokenizer was run over them.
+- **Why the always-on figure fell from ~1,028.** Which change between the two runs moved it, in the skills' descriptions or in how the command counts, was not traced.
+- **Antigravity.** Nothing was run there.
 
 ## The Claude Code gates from the plugin — V1 to V5 (#256)
 
