@@ -18,8 +18,8 @@
 - Acceptance criteria:
   - [ ] **AC1:** No link or sentence in either README SHALL send a reader to `scripts/test-gates.sh` for a case: each of the three links names `scripts/test-gates/`, and the text says `scripts/test-gates.sh` runs it. The drift table's three citations are unchanged.
   - [ ] **AC2:** The lead of "Fidelity between the two harnesses" SHALL say what the table does: each row states what was run, and says so where a part was not.
-  - [ ] **AC3:** The always-on figure and the inception skills' figure SHALL each be stated with the version they were measured on, as ~740 and ~410 on 0.49.0. The reviewers, their rulebooks, the contract and an installed reviewer's description SHALL be stated without a number.
-  - [ ] **AC4:** `docs/verified.md` SHALL record the run of 2027-01-02: the command, both versions, the always-on figure, the figure of each of the thirteen skills, and which of the README's earlier figures it replaces and which it could not measure.
+  - [x] **AC3:** The always-on figure and the inception skills' figure SHALL each be stated with the version they were measured on, as ~740 and ~410 on 0.49.0. The reviewers, their rulebooks, the contract and an installed reviewer's description SHALL be stated without a number.
+  - [x] **AC4:** `docs/verified.md` SHALL record the run of 2027-01-02: the command, both versions, the always-on figure, the figure of each of the thirteen skills, and which of the README's earlier figures it replaces and which it could not measure.
   - [ ] **AC5:** `README.md` and `README.ja.md` SHALL change at the same three places and make the same claims there. `scripts/check-readme-claims.py`, `scripts/check-markdown-fences.py` and `scripts/check-leakage.sh` pass, and `./scripts/check-version-bump.py` passes with no bump.
 - Out of scope:
   - The `Tested against:` line in `## Status`, which is behind `docs/verified.md` too. #162 is that line's issue and asks for more than a corrected line.
@@ -50,5 +50,5 @@ Asked and answered on 2027-01-02; the maintainer took the recommended answer.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.
-- [ ] T1: the run's section in `docs/verified.md`, then the token paragraph and the inception skills' sentence in both READMEs; `check-readme-claims.py`, `check-markdown-fences.py` and `check-leakage.sh` pass (AC3, AC4, AC5)
+- [x] T1: the run's section in `docs/verified.md`, then the token paragraph and the inception skills' sentence in both READMEs; `check-readme-claims.py`, `check-markdown-fences.py` and `check-leakage.sh` pass (AC3, AC4, AC5)
 - [ ] T2: the three links and the fidelity lead in both READMEs; the two files compared place by place; the same three guards, `check-version-bump.py`, and the suite once under `sh` (AC1, AC2, AC5)
