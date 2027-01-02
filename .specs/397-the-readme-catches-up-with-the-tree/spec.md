@@ -12,7 +12,7 @@
 - What is true today, measured on `main` at `f300e1f`:
   - **Where the cases live.** `README.md` links `scripts/test-gates.sh` at lines 43, 184 and 259 (`README.ja.md`: 45, 192, 267), and line 184 says a verified claim names "the case in" that file. The file holds no `report` call; the cases are in `scripts/test-gates/`, one file per subject. The drift table cites three cases as `test-gates.sh` and their names, which is still how a reader sees them: all three are in `scripts/test-gates/plugin-gates.sh`, and running the file prints them.
   - **The fidelity table's lead.** "Every row was produced by running it" (line 237; 245 in Japanese) stands above two rows that say a part was not run: "an update arriving not run (#265)" and "that delivery not run in a session (#324)".
-  - **The token figures.** `claude plugin details gate-sdd` on 0.49.0, with Claude Code 2.1.358, reports ~741 tokens always-on for thirteen skills and no agents, and ~60, ~60, ~60, ~40, ~60, ~60 and ~70 for `northstar`, `prd`, `design-doc`, `roadmap`, `backlog`, `sprint` and `contract`, ~410 together. The shipped files are those of the `gate-sdd--v0.49.0` tag. The README says ~1,000 and ~580, from the run of 2026-10-05 (#235).
+  - **The token figures.** `claude plugin details gate-sdd` on 0.49.0, with Claude Code 2.1.358, reports ~741 tokens always-on for thirteen skills and no agents, and ~60, ~60, ~60, ~40, ~60, ~60 and ~70 for `northstar`, `prd`, `design-doc`, `roadmap`, `backlog`, `sprint` and `contract`, ~410 together. The shipped files are those of the `gate-sdd--v0.49.0` tag. The README says ~1,000, from the run of 2026-10-05 (#235), and ~580, which #219 set on 2026-09-30.
   - The other three figures in that paragraph cannot be measured by that command now. "About 2,100" for the three reviewers and "about 100" for one installed reviewer's description came from the same 2026-10-05 run, on a tree whose plugin still registered the reviewers. `docs/verified.md` says the "~5,900" for the rulebooks and the contract is older than that run and was not re-measured.
   - `scripts/check-readme-claims.py` reads none of the three statements, and no case in the suite reads this repository's READMEs for them.
 - Acceptance criteria:
@@ -47,6 +47,11 @@ Asked and answered on 2027-01-02; the maintainer took the recommended answer.
 - Affected files: `README.md`, `README.ja.md`, `docs/verified.md`. Nothing shipped.
 - **Coverage gap:** nothing mechanical reads these three statements, before or after. The proof is the run recorded in `docs/verified.md`, the two READMEs read side by side, and the guards that already read the READMEs staying green.
 - Rollback: revert the pull request.
+- Review, 2027-01-02: CLEAN at `10ee485`, 0 BLOCKER and 0 HIGH, by `gate-sdd-reviewer` as a subagent. It ran the suite under macOS `sh` (557 passed) and every other validator, compared the record's table with the run's saved output, and reproduced the empty diff against the tag. It could not run `claude plugin details`, read a file's size or read the CLI's version, so those three rest on the author's runs.
+  - MEDIUM, fixed (C-9): the record gave no outcome for AC1, AC2 or AC5. `docs/verified.md` gains a paragraph for them. The file is not on the source globs, so the receipt stands.
+  - INFO, fixed: this spec said ~580 came from the 2026-10-05 run. #219 set it, as the record already said; the sentence under Requirements is corrected.
+  - INFO, left: the reviewer did not re-measure the byte sizes. They are the author's, measured at `f300e1f`.
+  - INFO, left: the CLI's version is what `claude --version` printed in the authoring session.
 
 ## 3. Tasks (TDD-ordered)
 > One task is one complete Red-Green-Refactor cycle, so one green commit. No task is sequenced after the review.

@@ -315,6 +315,8 @@ The command calls the per-skill figures rounded and all of its counts estimates.
 
 **What it could not measure, and what the READMEs say instead.** The command lists what the plugin registers, and since #235 that is no agent. So it gives no figure for the three reviewers ("about 2,100" on invoke), for the description of the one reviewer a project installs ("about 100"), or for the rulebooks and the contract ("~5,900", which the section above already calls older than its run). The READMEs now state all three without a number, as "several thousand tokens" together. What was measured for that phrase is size on disk at `f300e1f`: the three reviewers are 7,524 bytes, their six rulebooks 15,382 and the contract 9,534, which is 32,440 bytes.
 
+**The acceptance criteria this table does not carry.** AC1, AC2 and AC5 are sentences changed in both READMEs, and nothing mechanical reads them. They were read place by place: a word diff of each README against `f300e1f` shows the same six sentences changed in each, and nothing else. `check-readme-claims.py`, `check-markdown-fences.py` and `check-leakage.sh` pass on the result, `check-version-bump.py f300e1f` reports that no shipped file changed, and the suite printed 557 passed, 0 failed, 1 skipped under macOS `sh`, in the author's run and in the reviewer's.
+
 ### What this run does not support
 
 - **That a session's context grows by ~741 tokens.** The figure is the command's projection. No session's usage was read.
